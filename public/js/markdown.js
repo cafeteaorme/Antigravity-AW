@@ -1,0 +1,360 @@
+// Rich zero-dependency safe Markdown & Syntax Highlighter for Antigravity LAN
+import { ico } from './icons.js';
+
+export function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const SAFE_COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|(?:rgb|hsl)a?\(\s*[\d.\s,%/-]+\)|[a-zA-Z]{3,24}|var\(--[a-zA-Z0-9-]+\))$/;
+
+function sanitizeCssColor(val) {
+  const s = String(val || '').trim();
+  if (!s || s.length > 48) return '';
+  return SAFE_COLOR_RE.test(s) ? s : '';
+}
+
+function sanitizeInlineStyle(styleStr) {
+  const out = [];
+  for (const decl of String(styleStr || '').split(';')) {
+    const idx = decl.indexOf(':');
+    if (idx <= 0) continue;
+    const prop = decl.slice(0, idx).trim().toLowerCase();
+    const val = decl.slice(idx + 1).trim();
+    if (prop === 'color') {
+      const c = sanitizeCssColor(val);
+      if (c) out.push(`color:${c}`);
+    } else if (prop === 'background' || prop === 'background-color') {
+      const c = sanitizeCssColor(val);
+      if (c) out.push(`background-color:${c};padding:0 4px;border-radius:4px`);
+    } else if (prop === 'font-weight' && /^(?:bold|[4-8]00)$/.test(val)) {
+      out.push(`font-weight:${val}`);
+    }
+  }
+  return out.join(';');
+}
+
+// --- Zero-dependency Single-pass Syntax Highlighter ---
+const CODE_KEYWORDS = new Set([
+  'const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue',
+  'try', 'catch', 'finally', 'throw', 'new', 'class', 'extends', 'super', 'import', 'export', 'from', 'default', 'async',
+  'await', 'yield', 'typeof', 'instanceof', 'in', 'of', 'true', 'false', 'null', 'undefined', 'void', 'this', 'static',
+  'def', 'elif', 'lambda', 'pass', 'with', 'as', 'None', 'True', 'False', 'and', 'or', 'not', 'is', 'raise', 'global', 'nonlocal',
+  'func', 'struct', 'enum', 'protocol', 'actor', 'guard', 'defer', 'mutating', 'private', 'public', 'internal', 'final', 'override',
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'ON', 'GROUP', 'BY', 'ORDER', 'LIMIT', 'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'TABLE', 'AND', 'OR', 'NOT', 'AS', 'DISTINCT',
+  'select', 'from', 'where', 'join', 'order', 'group', 'limit', 'insert', 'update', 'delete', 'create', 'table',
+  'if', 'then', 'fi', 'elif', 'esac', 'done', 'local', 'export', 'echo', 'exit', 'set',
+]);
+
+function highlightCode(rawCode, langRaw = '') {
+  const lang = String(langRaw || '').trim().toLowerCase();
+  const escaped = escapeHtml(rawCode);
+  if (!escaped) return '';
+
+  if (lang === 'diff' || lang === 'patch') {
+    return escaped.split('\n').map((line) => {
+      if (line.startsWith('+++') || line.startsWith('---')) return `<span class="tok-meta">${line}</span>`;
+      if (line.startsWith('@@')) return `<span class="tok-hunk">${line}</span>`;
+      if (line.startsWith('+')) return `<span class="tok-add">${line}</span>`;
+      if (line.startsWith('-')) return `<span class="tok-del">${line}</span>`;
+      return line;
+    }).join('\n');
+  }
+
+  if (lang === 'json' || lang === 'jsonc') {
+    return escaped.replace(
+      /(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;)(\s*:)?|\b(true|false|null)\b|\b(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|(\/\/[^\n]*)/g,
+      (m, str, colon, kw, num, comment) => {
+        if (comment) return `<span class="tok-comment">${comment}</span>`;
+        if (str && colon) return `<span class="tok-prop">${str}</span>${colon}`;
+        if (str) return `<span class="tok-str">${str}</span>`;
+        if (kw) return `<span class="tok-kw">${kw}</span>`;
+        if (num) return `<span class="tok-num">${num}</span>`;
+        return m;
+      },
+    );
+  }
+
+  if (lang === 'html' || lang === 'xml' || lang === 'svg') {
+    return escaped.replace(
+      /(&lt;!--[\s\S]*?--&gt;)|(&lt;\/?[a-zA-Z0-9:-]+)([\s\S]*?)(\/?&gt;)/g,
+      (m, comment, openTag, attrs, closeTag) => {
+        if (comment) return `<span class="tok-comment">${comment}</span>`;
+        const hiAttrs = attrs.replace(
+          /\b([a-zA-Z_:-][a-zA-Z0-9_:-]*)(=)(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;)/g,
+          '<span class="tok-prop">$1</span>$2<span class="tok-str">$3</span>',
+        );
+        return `<span class="tok-tag">${openTag}</span>${hiAttrs}<span class="tok-tag">${closeTag}</span>`;
+      },
+    );
+  }
+
+  if (lang === 'css' || lang === 'scss') {
+    return escaped.replace(
+      /(\/\*[\s\S]*?\*\/)|(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;)|(--[a-zA-Z0-9-]+)|(#[0-9a-fA-F]{3,8}\b)|(\b\d+(?:\.\d+)?(?:px|rem|em|%|dvh|vh|vw|ms|s|deg)\b)|(@[a-zA-Z-]+)/g,
+      (m, comment, str, cssVar, hex, num, atRule) => {
+        if (comment) return `<span class="tok-comment">${comment}</span>`;
+        if (str) return `<span class="tok-str">${str}</span>`;
+        if (cssVar) return `<span class="tok-prop">${cssVar}</span>`;
+        if (hex) return `<span class="tok-num">${hex}</span>`;
+        if (num) return `<span class="tok-num">${num}</span>`;
+        if (atRule) return `<span class="tok-kw">${atRule}</span>`;
+        return m;
+      },
+    );
+  }
+
+  if (lang === 'text' || lang === 'txt' || lang === 'plain' || lang === '') {
+    return escaped;
+  }
+
+  // General-purpose highlighter (JS/TS/Python/Swift/Bash/SQL/Go/Rust/Java)
+  const isHashComment = /^(py|python|sh|bash|zsh|shell|yaml|yml|toml|ruby|rb)$/.test(lang);
+  const tokenRe = isHashComment
+    ? /(#[^\n]*)|(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&]|&(?!#39;))*?&#39;|`[^`]*?`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)(\s*\()?/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&]|&(?!#39;))*?&#39;|`[^`]*?`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)(\s*\()?/g;
+
+  return escaped.replace(tokenRe, (m, comment, str, num, ident, callParen) => {
+    if (comment) return `<span class="tok-comment">${comment}</span>`;
+    if (str) return `<span class="tok-str">${str}</span>`;
+    if (num) return `<span class="tok-num">${num}</span>`;
+    if (ident) {
+      if (CODE_KEYWORDS.has(ident)) return `<span class="tok-kw">${ident}</span>${callParen || ''}`;
+      if (callParen) return `<span class="tok-fn">${ident}</span>${callParen}`;
+      if (/^[A-Z][A-Za-z0-9_]+$/.test(ident)) return `<span class="tok-type">${ident}</span>`;
+    }
+    return m;
+  });
+}
+
+function buildCodeBlockHtml(lang, code, idx, streaming = false) {
+  const cleanLang = String(lang || '').trim() || 'text';
+  const safeLang = escapeHtml(cleanLang);
+  const trimmedCode = String(code || '').replace(/\n$/, '');
+  const highlighted = highlightCode(trimmedCode, cleanLang);
+  return `<div class="md-code-wrap${streaming ? ' is-streaming' : ''}"><div class="md-code-head"><span class="md-code-lang">${safeLang}${streaming ? ' · 生成中' : ''}</span><button type="button" class="md-copy-btn" data-copy-code="${idx}">复制</button></div><pre><code class="lang-${safeLang}">${highlighted}</code></pre></div>`;
+}
+
+const LOCAL_FILE_LINK_RE = new RegExp('\\[([^\\]]+)\\]\\((' + 'fi' + 'le://' + '[^\\s)]+)\\)', 'g');
+
+function renderInline(raw) {
+  const tokens = [];
+  const stash = (html) => {
+    const id = tokens.length;
+    tokens.push(html);
+    return `\u0000T${id}\u0000`;
+  };
+
+  let src = String(raw ?? '');
+
+  // 1. Protect inline code first
+  src = src.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code>${escapeHtml(code)}</code>`));
+
+  // 2. Whitelisted safe rich-text coloring & semantic tags before HTML escaping
+  src = src.replace(/<span\s+style=(["'])(.*?)\1\s*>([\s\S]*?)<\/span>/gi, (_, _q, style, inner) => {
+    const safeStyle = sanitizeInlineStyle(style);
+    if (!safeStyle) return inner;
+    return stash(`<span class="md-colored" style="${safeStyle}">${renderInline(inner)}</span>`);
+  });
+  src = src.replace(/<font\s+color=(["']?)([^"'>\s]+)\1\s*>([\s\S]*?)<\/font>/gi, (_, _q, color, inner) => {
+    const safeColor = sanitizeCssColor(color);
+    if (!safeColor) return inner;
+    return stash(`<span class="md-colored" style="color:${safeColor}">${renderInline(inner)}</span>`);
+  });
+  src = src.replace(/<mark>([\s\S]*?)<\/mark>/gi, (_, inner) => stash(`<mark class="md-mark">${renderInline(inner)}</mark>`));
+  src = src.replace(/<kbd>([\s\S]*?)<\/kbd>/gi, (_, inner) => stash(`<kbd class="md-kbd">${escapeHtml(inner)}</kbd>`));
+  src = src.replace(/<u>([\s\S]*?)<\/u>/gi, (_, inner) => stash(`<span class="md-underline">${renderInline(inner)}</span>`));
+  src = src.replace(/<sup>([\s\S]*?)<\/sup>/gi, (_, inner) => stash(`<sup>${escapeHtml(inner)}</sup>`));
+  src = src.replace(/<sub>([\s\S]*?)<\/sub>/gi, (_, inner) => stash(`<sub>${escapeHtml(inner)}</sub>`));
+
+  // 3. Escape remaining raw HTML
+  let s = escapeHtml(src);
+
+  // 4. Local workspace URI links rendered as desktop-style file chips
+  s = s.replace(LOCAL_FILE_LINK_RE, (_, label, rawUri) => {
+    const cleanPath = decodeURIComponent(rawUri.slice(7)).replace(/#L\d+(?:-L\d+)?$/, '');
+    return `<span class="md-file-chip" title="${escapeHtml(cleanPath)}">${ico('fileText', 'ico-xs')}<span>${label}</span></span>`;
+  });
+
+  // 5. Standard web / relative links [label](url)
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, (_, label, url) => {
+    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
+
+  // 6. ==highlight== syntax
+  s = s.replace(/==([^=\n]+)==/g, '<mark class="md-mark">$1</mark>');
+
+  // 7. Bold, italic, strike
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^\w])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+
+  // 8. Restore protected tokens
+  s = s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  return s;
+}
+
+const ALERT_META = {
+  NOTE: { cls: 'note', label: '说明', icon: 'info' },
+  TIP: { cls: 'tip', label: '建议', icon: 'sparkles' },
+  IMPORTANT: { cls: 'important', label: '重要', icon: 'zap' },
+  WARNING: { cls: 'warning', label: '警告', icon: 'alertTriangle' },
+  CAUTION: { cls: 'caution', label: '高风险', icon: 'shieldAlert' },
+};
+
+function renderListItems(rawLines, ordered = false) {
+  const tag = ordered ? 'ol' : 'ul';
+  const itemsHtml = rawLines.map((raw) => {
+    const indentMatch = raw.match(/^(\s*)/);
+    const indentSpaces = indentMatch ? indentMatch[1].length : 0;
+    const level = Math.min(3, Math.floor(indentSpaces / 2));
+    const stripped = ordered
+      ? raw.replace(/^\s*\d+\.\s+/, '')
+      : raw.replace(/^\s*[-*+]\s+/, '');
+    const taskMatch = !ordered ? stripped.match(/^\[( |x|X)\]\s+(.*)$/) : null;
+    if (taskMatch) {
+      const done = taskMatch[1].toLowerCase() === 'x';
+      return `<li class="md-task-item${done ? ' is-done' : ''}" data-indent="${level}"><span class="md-task-box${done ? ' checked' : ''}" aria-hidden="true">${done ? ico('check', 'ico-xs') : ''}</span><span>${renderInline(taskMatch[2])}</span></li>`;
+    }
+    return `<li${level > 0 ? ` class="md-sub-li" data-indent="${level}"` : ''}>${renderInline(stripped)}</li>`;
+  }).join('');
+  return `<${tag}>${itemsHtml}</${tag}>`;
+}
+
+export function renderMarkdown(md) {
+  const text = String(md ?? '').replace(/\r\n/g, '\n');
+  if (!text.trim()) return '';
+
+  // Extract closed fenced code blocks first
+  const blocks = [];
+  let withPlaceholders = text.replace(/```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    blocks.push(buildCodeBlockHtml(lang, code, idx, false));
+    return `\n\u0000B${idx}\u0000\n`;
+  });
+
+  // Handle streaming unclosed fenced code block cleanly so long code never flickers back to plain text
+  const unclosedMatch = withPlaceholders.match(/(?:^|\n)```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*)$/);
+  if (unclosedMatch) {
+    const idx = blocks.length;
+    blocks.push(buildCodeBlockHtml(unclosedMatch[1], unclosedMatch[2], idx, true));
+    const cutPos = unclosedMatch.index + (unclosedMatch[0].startsWith('\n') ? 1 : 0);
+    withPlaceholders = `${withPlaceholders.slice(0, cutPos)}\n\u0000B${idx}\u0000\n`;
+  }
+
+  const lines = withPlaceholders.split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    const blockMatch = trimmed.match(/^\u0000B(\d+)\u0000$/);
+    if (blockMatch) {
+      out.push(blocks[Number(blockMatch[1])]);
+      i++;
+      continue;
+    }
+
+    // Headings
+    const hMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (hMatch) {
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${renderInline(hMatch[2])}</h${lvl}>`);
+      i++;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      out.push('<hr/>');
+      i++;
+      continue;
+    }
+
+    // Blockquote & GFM Alerts (> [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION])
+    if (trimmed.startsWith('>')) {
+      const qLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      const alertMatch = qLines[0]?.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+      if (alertMatch) {
+        const meta = ALERT_META[alertMatch[1].toUpperCase()] || ALERT_META.NOTE;
+        const firstRest = alertMatch[2]?.trim();
+        const bodyLines = firstRest ? [firstRest, ...qLines.slice(1)] : qLines.slice(1);
+        out.push(
+          `<div class="md-alert md-alert-${meta.cls}"><div class="md-alert-head">${ico(meta.icon, 'ico-sm')}<span>${meta.label}</span></div><div class="md-alert-body">${bodyLines.map(renderInline).join('<br/>')}</div></div>`,
+        );
+      } else {
+        out.push(`<blockquote>${qLines.map(renderInline).join('<br/>')}</blockquote>`);
+      }
+      continue;
+    }
+
+    // Table
+    if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const parseRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+      const headers = parseRow(lines[i]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().includes('|') && !lines[i].trim().startsWith('\u0000B')) {
+        rows.push(parseRow(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInline(r[idx] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`;
+      out.push(`<div class="md-table-wrap"><table>${thead}${tbody}</table></div>`);
+      continue;
+    }
+
+    // Unordered list (including task checkboxes and nested items)
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push(lines[i]);
+        i++;
+      }
+      out.push(renderListItems(items, false));
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(lines[i]);
+        i++;
+      }
+      out.push(renderListItems(items, true));
+      continue;
+    }
+
+    // Paragraph
+    const pLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^\u0000B\d+\u0000$/.test(lines[i].trim()) &&
+      !/^(#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+|(-{3,}|\*{3,})$)/.test(lines[i].trim())
+    ) {
+      pLines.push(lines[i]);
+      i++;
+    }
+    out.push(`<p>${pLines.map(renderInline).join('<br/>')}</p>`);
+  }
+
+  return out.join('\n');
+}

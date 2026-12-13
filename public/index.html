@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-palette="obsidian" data-theme="dark" data-ui-style="pokespire" data-motion-tier="flagship">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Antigravity" />
+  <meta name="theme-color" content="#090d14" />
+  <title>Antigravity Web</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <link rel="stylesheet" href="css/app.css" />
+  <link rel="stylesheet" href="css/spire-update-guard.css" />
+</head>
+<body>
+  <!-- PIN Lock Screen -->
+  <div id="lockScreen" class="lock-screen hidden">
+    <form id="loginForm" class="lock-card">
+      <img src="icon.svg" alt="Antigravity" class="lock-logo" />
+      <h1>Antigravity Web</h1>
+      <p>直连本机 Antigravity 工作台（macOS / Linux）· 一次登录 1 年有效</p>
+      <input
+        id="pinInput"
+        class="lock-input"
+        type="password"
+        inputmode="numeric"
+        autocomplete="current-password"
+        placeholder="输入访问口令"
+        required
+      />
+      <button id="loginBtn" type="submit" class="btn btn-primary btn-full">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+        <span>解锁进入</span>
+      </button>
+      <div id="loginError" class="lock-error"></div>
+    </form>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="appShell" class="app-shell hidden">
+    <div id="mobileBackdrop" class="backdrop hidden"></div>
+
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand-left">
+            <img src="icon.svg" alt="Antigravity" />
+            <span class="brand-title">Antigravity</span>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.7.0</button>
+          </div>
+          <div style="display:flex;gap:5px;">
+            <button id="closeSidebarBtn" class="icon-btn mobile-only" title="收起侧栏"></button>
+          </div>
+        </div>
+
+        <div class="search-box">
+          <span id="searchIconSlot"></span>
+          <input id="sidebarSearch" type="search" placeholder="搜索标题、项目或历史正文" autocomplete="off" />
+        </div>
+
+        <div id="sidebarControls" class="sidebar-controls-row">
+          <div class="group-toggle" data-sliding-tabs="1" role="group" aria-label="分组模式">
+            <button id="grpProjectBtn" type="button" class="active">按项目</button>
+            <button id="grpAllBtn" type="button">全部</button>
+          </div>
+          <div id="sidebarSortControl" class="sort-pill-wrap">
+            <button id="sidebarSortBtn" type="button" class="sort-pill-btn" aria-haspopup="listbox" aria-expanded="false" title="切换会话排序方式">
+              <span id="sidebarSortLabel">置顶 + 最近活动</span>
+            </button>
+            <div id="sidebarSortMenu" class="sort-popover hidden" role="listbox" aria-label="会话排序方式">
+              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="pinned_updated">置顶 + 最近活动</button>
+              <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="updated">纯最近活动</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="sidebarFilters" class="filter-chips-row">
+          <button type="button" class="filter-chip active" data-filter="all">全部</button>
+          <button type="button" class="filter-chip" data-filter="starred">星标</button>
+          <button type="button" class="filter-chip" data-filter="swarm">Swarm</button>
+          <button type="button" class="filter-chip" data-filter="running">运行中</button>
+          <button type="button" class="filter-chip" data-filter="archived">已归档</button>
+        </div>
+
+        <div class="sidebar-actions">
+          <button id="newSessionBtn" class="btn btn-primary"></button>
+          <button id="dispatchDesktopBtn" class="btn btn-ghost hidden" title="向桌面端新建任务"></button>
+        </div>
+      </div>
+
+      <div id="sidebarList" class="sidebar-scroll"></div>
+
+      <div class="sidebar-footer">
+        <div id="quotaTipsPopover" class="quota-tips-popover hidden" role="dialog" aria-label="模型额度详情与重置时间"></div>
+        <div id="quotaMini" class="quota-mini" role="button" tabindex="0" aria-expanded="false" aria-controls="quotaTipsPopover" title="点击展开详细额度与重置时间">
+          <div class="qm-loading">额度加载中...</div>
+        </div>
+        <div class="footer-btns">
+          <button id="openSettingsBtn" class="btn btn-ghost btn-sm" style="flex:1;"></button>
+          <button id="refreshSidebarBtn" class="icon-btn" title="刷新列表"></button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Stage -->
+    <main class="main-stage">
+      <header class="topbar">
+        <button id="openSidebarBtn" class="icon-btn mobile-only" title="会话列表"></button>
+        <div class="topbar-info">
+          <div id="stageTitle" class="topbar-title">Antigravity</div>
+          <div id="stageSub" class="topbar-sub">正在加载桌面会话...</div>
+        </div>
+        <div class="topbar-controls">
+          <button id="activeTasksPill" class="pill-badge live hidden" title="查看运行中任务"></button>
+          <span id="connBadge" class="pill-badge"><span class="dot"></span><span class="conn-label">连接中</span></span>
+          <button id="toggleRightBtn" class="icon-btn" title="文件与产物面板"></button>
+        </div>
+      </header>
+
+      <!-- Real-time Permission Banner (Manual Mode Only) -->
+      <section id="permBanner" class="perm-banner hidden"></section>
+
+      <!-- Collapsible Context Bar with bottom-right chevron toggle -->
+      <div id="contextBarWrap" class="context-bar-wrap hidden">
+        <section id="contextBar" class="context-bar collapsed"></section>
+        <button id="contextBarToggle" type="button" class="context-bar-toggle" aria-expanded="false" title="展开/收起会话工具栏"></button>
+      </div>
+
+      <!-- In-Conversation Search Bar -->
+      <div id="chatSearchBar" class="chat-search-bar hidden" role="search" aria-label="在当前对话中搜索">
+        <span id="chatSearchIconSlot"></span>
+        <input id="chatSearchInput" type="search" placeholder="在当前对话中搜索关键词..." autocomplete="off" />
+        <span id="chatSearchCount" class="chat-search-count">0 / 0</span>
+        <button id="chatSearchPrev" type="button" class="icon-btn btw-mini-btn" title="上一条匹配 (Shift+Enter)"></button>
+        <button id="chatSearchNext" type="button" class="icon-btn btw-mini-btn" title="下一条匹配 (Enter)"></button>
+        <button id="chatSearchClose" type="button" class="icon-btn btw-mini-btn" title="关闭搜索 (Esc)"></button>
+      </div>
+
+      <!-- Chat / Swarm Canvas -->
+      <section id="chatScroll" class="chat-scroll">
+        <div id="chatInner" class="chat-inner"></div>
+      </section>
+
+      <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" title="回到底部">
+        <span class="unread-dot hidden" id="scrollUnreadDot"></span>
+      </button>
+
+      <!-- Always-available Slim Composer -->
+      <footer id="composerWrap" class="composer-wrap">
+        <div class="composer-inner">
+          <div id="slashPopover" class="slash-popover hidden"></div>
+          <div id="pluginPopover" class="workbench-popover hidden" role="dialog" aria-label="常用插件与中文说明"></div>
+          <div id="tplPopover" class="workbench-popover hidden" role="dialog" aria-label="共享 Prompt 模板库"></div>
+          <div id="modelPopover" class="model-popover hidden" role="dialog" aria-label="选择模型与思考强度"></div>
+
+          <div id="composerExtras" class="composer-extras collapsed">
+            <div class="composer-meta-row">
+              <button id="modelTierBtn" type="button" class="mini-select model-tier-btn" aria-expanded="false" title="选择模型与下一级思考强度"></button>
+              <button id="slashBtn" type="button" class="pill-badge" title="斜杠命令与含义说明"></button>
+              <button id="pluginBtn" type="button" class="pill-badge" title="选择常用插件/技能并查看中文解释"></button>
+              <button id="tplBtn" type="button" class="pill-badge" title="打开与桌面端共享的 Prompt 模板库"></button>
+              <span id="ctxUsageBadge" class="pill-badge" style="margin-left:auto;">0 / 1M</span>
+            </div>
+
+            <div id="quickCommandsRow" class="quick-phrases-row" aria-label="快捷指令"></div>
+          </div>
+
+          <div id="queueStrip" class="queue-strip hidden" aria-live="polite"></div>
+          <div id="attachStrip" class="attach-strip hidden"></div>
+
+          <div class="composer-box">
+            <input id="fileInput" type="file" multiple class="hidden" />
+            <input id="photoInput" type="file" accept="image/*" multiple class="hidden" />
+            <button id="composerExtrasBtn" type="button" class="icon-btn composer-mini-btn" aria-expanded="false" title="展开/收起模型与快捷指令"></button>
+            <button id="photoBtn" type="button" class="icon-btn composer-mini-btn" title="相册或拍照发图"></button>
+            <button id="fileBtn" type="button" class="icon-btn composer-mini-btn" title="附加文件"></button>
+            <button id="btwOpenBtn" type="button" class="icon-btn composer-mini-btn btw-trigger-btn" title="打开本会话旁路提问"></button>
+            <textarea
+              id="promptInput"
+              class="composer-textarea"
+              rows="1"
+              placeholder="输入指令续聊..."
+            ></textarea>
+            <button id="stopBtn" type="button" class="stop-btn hidden" title="停止当前对话"></button>
+            <button id="sendBtn" type="button" class="send-btn" title="发送"></button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Right Auxiliary Pane (Files, Artifacts, Subagents & Side-Questions) -->
+    <aside id="rightPane" class="right-pane collapsed">
+      <div class="right-head">
+        <div class="seg-tabs seg-4" data-sliding-tabs="1" style="flex:1;">
+          <button id="rightTabFiles" class="seg-tab active"></button>
+          <button id="rightTabArtifacts" class="seg-tab"></button>
+          <button id="rightTabSubagents" class="seg-tab"></button>
+          <button id="rightTabBtw" class="seg-tab"></button>
+        </div>
+        <button id="closeRightBtn" class="icon-btn" title="关闭面板"></button>
+      </div>
+      <div id="rightBody" class="right-body"></div>
+      <div id="rightBtwComposer" class="right-btw-composer hidden">
+        <textarea
+          id="btwPanelInput"
+          class="btw-panel-textarea"
+          rows="1"
+          placeholder="输入旁路问题，回车即问..."
+        ></textarea>
+        <button id="btwPanelSendBtn" type="button" class="send-btn btw-panel-send" title="发送旁路提问"></button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Modal Container -->
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="modalTitle">标题</h3>
+        <button id="modalCloseBtn" class="icon-btn"></button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Full-screen Image Lightbox -->
+  <div id="lightboxOverlay" class="lightbox-overlay hidden">
+    <div class="lightbox-bar">
+      <a id="lightboxDownload" class="btn btn-ghost btn-sm" download>保存原图</a>
+      <button id="lightboxClose" class="icon-btn" title="关闭预览"></button>
+    </div>
+    <img id="lightboxImg" alt="Preview" />
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="js/spire-update-guard.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

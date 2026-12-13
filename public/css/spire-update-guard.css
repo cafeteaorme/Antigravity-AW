@@ -1,0 +1,299 @@
+/* ==========================================================================
+   spire-update-guard.css — Non-intrusive Update Prompt Capsule
+   - Top-center floating pill avoiding topbars & iOS safe-area insets
+   - GPU-only pulsing dot (spireUpdatePing), zero backdrop-filter, zero rAF
+   - Pure semantic CSS tokens (--sug-*) inheriting host site palettes
+   - Full 6-viewport adaptation (>= 44px coarse touch targets, >= 12px text)
+   ========================================================================== */
+
+:root {
+  --sug-z: 9996;
+  --sug-top-offset: 12px;
+  --sug-bg: var(--bg-elevated, var(--surface-elevated, #151b26));
+  --sug-fg: var(--text-primary, var(--fg, #eef3fb));
+  --sug-muted: var(--text-secondary, var(--muted, #9aa6ba));
+  --sug-border: var(--border-strong, var(--border, rgba(255, 255, 255, 0.16)));
+  --sug-shadow: var(--shadow-lg, 0 14px 36px rgba(4, 10, 22, 0.36), 0 2px 8px rgba(4, 10, 22, 0.2));
+  --sug-accent: var(--accent, #5ea8ff);
+  --sug-accent-fg: var(--accent-fg, #ffffff);
+  --sug-ping: var(--sug-accent, #f472b6);
+  --sug-badge-bg: var(--accent-soft, rgba(94, 168, 255, 0.16));
+  --sug-badge-fg: var(--accent, #7cc0ff);
+  --sug-dismiss-bg: transparent;
+  --sug-dismiss-hover: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  --sug-warn-bg: var(--warn-soft, rgba(245, 158, 11, 0.16));
+  --sug-warn-fg: var(--warn, #f59e0b);
+  --sug-radius: 999px;
+  --sug-font: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif);
+}
+
+html[data-theme="light"] {
+  --sug-bg: var(--bg-elevated, var(--surface-elevated, #ffffff));
+  --sug-fg: var(--text-primary, var(--fg, #142136));
+  --sug-muted: var(--text-secondary, var(--muted, #51627a));
+  --sug-border: var(--border-strong, var(--border, rgba(20, 33, 54, 0.14)));
+  --sug-shadow: var(--shadow-lg, 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.08));
+  --sug-dismiss-hover: var(--bg-hover, rgba(20, 33, 54, 0.07));
+}
+
+.sug-host {
+  position: fixed;
+  top: calc(var(--sug-top-offset, 12px) + env(safe-area-inset-top, 0px));
+  left: 50%;
+  z-index: var(--sug-z, 9996);
+  width: max-content;
+  max-width: calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  transform: translate3d(-50%, -18px, 0) scale(0.96);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.24s ease;
+  font-family: var(--sug-font);
+  box-sizing: border-box;
+}
+
+.sug-host[hidden] {
+  display: none !important;
+}
+
+.sug-host.is-visible {
+  transform: translate3d(-50%, 0, 0) scale(1);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.sug-pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 14px;
+  min-height: 44px;
+  border-radius: var(--sug-radius, 999px);
+  background: var(--sug-bg);
+  color: var(--sug-fg);
+  border: 1px solid var(--sug-border);
+  box-shadow: var(--sug-shadow);
+  box-sizing: border-box;
+  line-height: 1.35;
+}
+
+.sug-pill.is-confirming {
+  border-color: var(--sug-warn-fg);
+}
+
+.sug-dot-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 10px;
+  flex: 0 0 auto;
+}
+
+.sug-dot-ring {
+  position: absolute;
+  inset: -3px;
+  border-radius: 999px;
+  background: var(--sug-ping);
+  opacity: 0.42;
+  animation: sug-ping 2.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.sug-dot-core {
+  position: relative;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--sug-ping);
+}
+
+@keyframes sug-ping {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+.sug-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sug-msg {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sug-fg);
+  letter-spacing: 0.01em;
+}
+
+.sug-pill.is-confirming .sug-msg {
+  color: var(--sug-warn-fg);
+}
+
+.sug-ver {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--sug-badge-bg);
+  color: var(--sug-badge-fg);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sug-ver[hidden] {
+  display: none;
+}
+
+.sug-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.sug-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.16s ease, opacity 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.sug-btn:active {
+  transform: scale(0.96);
+}
+
+.sug-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.sug-btn:focus-visible {
+  outline: 2px solid var(--sug-accent);
+  outline-offset: 2px;
+}
+
+.sug-btn--primary {
+  background: var(--sug-accent);
+  color: var(--sug-accent-fg);
+}
+
+.sug-pill.is-confirming .sug-btn--primary {
+  background: var(--sug-warn-fg);
+  color: var(--sug-accent-fg);
+}
+
+.sug-btn--later {
+  background: var(--sug-dismiss-bg);
+  color: var(--sug-muted);
+  padding: 0 10px;
+}
+
+.sug-ico {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.sug-btn.is-busy .sug-ico--refresh {
+  animation: sug-spin 0.85s linear infinite;
+}
+
+@keyframes sug-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sug-btn--primary:hover:not(:disabled) {
+    opacity: 0.92;
+  }
+  .sug-btn--later:hover:not(:disabled) {
+    background: var(--sug-dismiss-hover);
+    color: var(--sug-fg);
+  }
+}
+
+@media (pointer: coarse) {
+  .sug-btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 14px;
+  }
+  .sug-btn--later {
+    padding: 0 12px;
+  }
+}
+
+@media (max-width: 520px) {
+  .sug-host {
+    width: calc(100vw - 20px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+    max-width: 460px;
+  }
+  .sug-pill {
+    flex-wrap: wrap;
+    border-radius: 18px;
+    padding: 8px 10px 8px 12px;
+    gap: 8px;
+  }
+  .sug-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-height: 460px) and (orientation: landscape) {
+  .sug-host {
+    top: calc(var(--sug-top-offset-landscape, 8px) + env(safe-area-inset-top, 0px));
+  }
+  .sug-pill {
+    padding: 4px 8px 4px 12px;
+    gap: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sug-host,
+  .sug-btn {
+    transition: none;
+  }
+  .sug-dot-ring,
+  .sug-btn.is-busy .sug-ico--refresh {
+    animation: none;
+  }
+}
+
+html[data-motion-tier="minimal"] .sug-dot-ring {
+  animation: none;
+}

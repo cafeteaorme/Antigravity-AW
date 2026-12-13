@@ -1,0 +1,899 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {
+  initConfig,
+  getConfig,
+  getPublicConfig,
+  saveConfig,
+  setPin,
+  verifyLogin,
+  validateSessionToken,
+  listActiveDevices,
+  revokeSession,
+  revokeAllOtherSessions,
+  getBridgeToken,
+  getNetworkAddresses,
+  loadAnnotationsCache,
+  upsertAnnotation,
+  loadHandoffLinks,
+  setHandoffLink,
+  getLinkedLanSession,
+  markBtwEntriesMerged,
+  deleteBtwThreadEntry,
+} from './config.mjs';
+import { AcpManager } from './acp-manager.mjs';
+import {
+  listDesktopConversations,
+  getDesktopConversation,
+  getBrainSwarmSnapshot,
+  resolveDesktopArtifact,
+  buildHandoffPrompt,
+  buildBtwContextFromDesktop,
+  registerDesktopBridge,
+  getDesktopBridgeStatus,
+  dispatchToDesktop,
+  updateDesktopConversation,
+  createDesktopWatcher,
+} from './desktop-bridge.mjs';
+import {
+  listDirectory,
+  readFilePreview,
+  saveUpload,
+  resolveUploadPath,
+  getMimeType,
+} from './workspace.mjs';
+import { testBark } from './notify.mjs';
+import { getWorkbenchState, saveSharedWorkbenchConfig } from './workbench-bridge.mjs';
+import { translatePrismTitle } from './prism-i18n.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
+const COOKIE_NAME = 'agylan_sid';
+
+const cfg = initConfig();
+const PORT = Number(process.env.AGY_LAN_PORT || cfg.port || 8787);
+const HOST = process.env.AGY_LAN_HOST || cfg.host || '0.0.0.0';
+
+const acp = new AcpManager();
+const sseClients = new Set();
+
+function broadcastSse(payload) {
+  const data = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(data);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+acp.on('event', (ev) => {
+  broadcastSse(ev);
+});
+
+const desktopWatcher = createDesktopWatcher(({ convId }) => {
+  if (sseClients.size > 0) {
+    broadcastSse({ type: 'desktop_conversation_updated', conversationId: convId, ts: Date.now() });
+  }
+});
+
+// Heartbeat every 20s to keep mobile Safari & Tailscale proxies alive
+setInterval(() => {
+  for (const res of sseClients) {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}, 20000);
+
+function parseCookies(req) {
+  const raw = req.headers.cookie || '';
+  const map = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      map[k] = decodeURIComponent(v);
+    }
+  }
+  return map;
+}
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function isLocalRequest(req) {
+  const ip = req.socket?.remoteAddress || '';
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+function sendJson(res, status, obj, extraHeaders = {}) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 24 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('请求体过大（超过 24MB 限制）'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new Error('无效的 JSON 请求体'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function serveStaticFile(res, filePath) {
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    res.writeHead(404);
+    res.end('Not Found');
+    return;
+  }
+  const mime = getMimeType(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const isFont = ext === '.woff2' || ext === '.woff';
+  const noCache = ext === '.html' || ext === '.js' || ext === '.css' || path.basename(filePath) === 'sw.js';
+  if (path.resolve(filePath) === path.join(PUBLIC_DIR, 'index.html')) {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const injected = raw.replace(
+      '</head>',
+      `  <meta name="app-build" content="${SERVER_BUILD_HASH}" />\n  <meta name="app-version" content="v${APP_VERSION}" />\n</head>`,
+    );
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Cache-Control': 'no-cache',
+    });
+    res.end(injected);
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': mime,
+    'Cache-Control': isFont ? 'public, max-age=31536000, immutable' : noCache ? 'no-cache' : 'public, max-age=3600',
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+const PKG_JSON = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+const APP_VERSION = String(PKG_JSON.version || '2.7.0');
+const CHANGELOG_PATH = path.resolve(__dirname, '..', 'CHANGELOG.md');
+let changelogCache = { mtimeMs: 0, payload: null };
+
+function parseSemverTuple(verStr = '') {
+  const m = String(verStr || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return [0, 0, 0];
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function classifyChangelogTag(headings = []) {
+  const joined = headings.join(' ').toLowerCase();
+  const hasAdd = /added|feat|new/.test(joined);
+  const hasUpd = /upgraded|changed/.test(joined);
+  const hasFix = /fixed|bug/.test(joined);
+  const hasOpt = /polished|opt|perf/.test(joined);
+  if (hasAdd && !hasUpd && !hasFix) return '新增';
+  if (hasFix && !hasAdd && !hasUpd) return '修复';
+  if (hasOpt && !hasAdd && !hasUpd) return '优化';
+  if (hasAdd) return '新增';
+  if (hasUpd) return '更新';
+  return '优化';
+}
+
+function parseChangelogFile() {
+  try {
+    if (!fs.existsSync(CHANGELOG_PATH)) {
+      return { ok: true, current_version: `v${APP_VERSION}`, latest_date: '', total: 0, entries: [] };
+    }
+    const st = fs.statSync(CHANGELOG_PATH);
+    if (changelogCache.payload && changelogCache.mtimeMs === st.mtimeMs) {
+      return changelogCache.payload;
+    }
+    const raw = fs.readFileSync(CHANGELOG_PATH, 'utf8').replace(/\r\n/g, '\n');
+    const lines = raw.split('\n');
+    const entries = [];
+    let cur = null;
+
+    const flushCur = () => {
+      if (!cur) return;
+      cur.tag = classifyChangelogTag(cur._headings);
+      const firstLead = cur.changes[0]?.lead || cur.changes[0]?.text || '';
+      cur.title = firstLead.replace(/（[^）]*）/g, '').slice(0, 48) || `版本 ${cur.version} 更新`;
+      delete cur._headings;
+      entries.push(cur);
+      cur = null;
+    };
+
+    for (const line of lines) {
+      const h2 = line.match(/^##\s+\[?v?([0-9]+\.[0-9]+\.[0-9]+)\]?\s*(?:[-–—]\s*(\d{4}-\d{2}-\d{2}))?/i);
+      if (h2) {
+        flushCur();
+        cur = {
+          version: `v${h2[1]}`,
+          date: h2[2] || '',
+          tag: '更新',
+          title: '',
+          changes: [],
+          _headings: [],
+        };
+        continue;
+      }
+      if (!cur) continue;
+      const h3 = line.match(/^###\s+(.+)$/);
+      if (h3) {
+        cur._headings.push(h3[1].trim());
+        continue;
+      }
+      const bullet = line.match(/^(\s*)[-*]\s+(.+)$/);
+      if (bullet) {
+        const indent = bullet[1].length;
+        const body = bullet[2].trim();
+        const leadMatch = body.match(/^\*\*(.+?)\*\*(?:[：:]\s*(.*))?$/);
+        if (leadMatch) {
+          cur.changes.push({
+            lead: leadMatch[1].trim(),
+            text: (leadMatch[2] || '').trim(),
+            sub: indent >= 2,
+          });
+        } else {
+          cur.changes.push({ lead: '', text: body.replace(/\*\*(.+?)\*\*/g, '$1'), sub: indent >= 2 });
+        }
+      }
+    }
+    flushCur();
+
+    // Sort strictly newest-first: date DESC, then semver DESC
+    entries.sort((a, b) => {
+      const da = a.date || '';
+      const db = b.date || '';
+      if (da !== db) return db.localeCompare(da);
+      const va = parseSemverTuple(a.version);
+      const vb = parseSemverTuple(b.version);
+      for (let i = 0; i < 3; i++) {
+        if (va[i] !== vb[i]) return vb[i] - va[i];
+      }
+      return 0;
+    });
+
+    const payload = {
+      ok: true,
+      current_version: `v${APP_VERSION}`,
+      latest_date: entries[0]?.date || '',
+      total: entries.length,
+      entries,
+    };
+    changelogCache = { mtimeMs: st.mtimeMs, payload };
+    return payload;
+  } catch (err) {
+    return { ok: false, error: err?.message || '读取更新日志失败', current_version: `v${APP_VERSION}`, entries: [] };
+  }
+}
+function computeServerBuildHash() {
+  const h = crypto.createHash('sha256');
+  h.update(APP_VERSION);
+  const files = [
+    'index.html',
+    'sw.js',
+    'css/app.css',
+    'css/spire-update-guard.css',
+    'js/app.js',
+    'js/markdown.js',
+    'js/icons.js',
+    'js/pokespire-ui.js',
+    'js/spire-update-guard.js',
+  ];
+  for (const rel of files) {
+    const p = path.join(PUBLIC_DIR, rel);
+    try {
+      if (fs.existsSync(p)) h.update(fs.readFileSync(p));
+    } catch {}
+  }
+  return h.digest('hex').slice(0, 8);
+}
+const SERVER_BUILD_HASH = computeServerBuildHash();
+
+function requireAuth(req, res) {
+  const cookies = parseCookies(req);
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const token = cookies[COOKIE_NAME] || bearer;
+  const session = validateSessionToken(token);
+  if (!session) {
+    sendJson(res, 401, { ok: false, error: '未登录或会话已过期', code: 'UNAUTHORIZED' });
+    return null;
+  }
+  return session;
+}
+
+async function handleApi(req, res, urlObj) {
+  const p = urlObj.pathname;
+  const method = req.method || 'GET';
+
+  if (p === '/api/health' && method === 'GET') {
+    res.setHeader('Cache-Control', 'no-store');
+    return sendJson(res, 200, {
+      ok: true,
+      service: 'antigravity-lan',
+      version: `v${APP_VERSION}`,
+      build: SERVER_BUILD_HASH,
+      acpReady: acp.ready,
+      agentInfo: acp.agentInfo,
+    });
+  }
+
+  if (p === '/api/changelog' && method === 'GET') {
+    return sendJson(res, 200, parseChangelogFile());
+  }
+
+  if (p === '/api/auth/status' && method === 'GET') {
+    const cookies = parseCookies(req);
+    const session = validateSessionToken(cookies[COOKIE_NAME]);
+    return sendJson(res, 200, {
+      authenticated: Boolean(session),
+      device: session ? { id: session.id, device: session.device, ip: session.ip } : null,
+    });
+  }
+
+  if (p === '/api/auth/login' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    const result = verifyLogin(body.pin, getClientIp(req), req.headers['user-agent']);
+    if (!result.ok) {
+      return sendJson(res, result.status || 401, { ok: false, error: result.error });
+    }
+    const maxAge = 365 * 24 * 60 * 60; // 1 year
+    const isHttps = String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+    const cookie = `${COOKIE_NAME}=${encodeURIComponent(result.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${isHttps ? '; Secure' : ''}`;
+    return sendJson(
+      res,
+      200,
+      { ok: true, device: { id: result.session.id, device: result.session.device }, expiresInDays: 365 },
+      { 'Set-Cookie': cookie },
+    );
+  }
+
+  if (p === '/api/auth/logout' && method === 'POST') {
+    const cookies = parseCookies(req);
+    const session = validateSessionToken(cookies[COOKIE_NAME]);
+    if (session) revokeSession(session.id);
+    const isHttps = String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+    const clearCookie = `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? '; Secure' : ''}`;
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie });
+  }
+
+  if (p === '/api/desktop/bridge/register' && method === 'POST') {
+    if (!isLocalRequest(req)) {
+      return sendJson(res, 403, { ok: false, error: '仅允许本机回环地址登记桥接' });
+    }
+    const token = req.headers['x-bridge-token'];
+    if (!token || token !== getBridgeToken()) {
+      return sendJson(res, 401, { ok: false, error: '无效的桥接令牌' });
+    }
+    const body = await readJsonBody(req, 16384);
+    const result = registerDesktopBridge(body);
+    broadcastSse({ type: 'desktop_bridge_updated', registeredAt: result.registeredAt });
+    return sendJson(res, 200, result);
+  }
+
+  const authSession = requireAuth(req, res);
+  if (!authSession) return;
+
+  if (p === '/api/events' && method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(`data: ${JSON.stringify({
+      type: 'connected',
+      ts: Date.now(),
+      pendingPermissions: acp.getAllPendingPermissions(),
+    })}\n\n`);
+    sseClients.add(res);
+    req.on('close', () => sseClients.delete(res));
+    return;
+  }
+
+  // --- Settings ---
+  if (p === '/api/settings' && method === 'GET') {
+    const catalog = acp.getModelCatalog();
+    return sendJson(res, 200, {
+      config: getPublicConfig(),
+      devices: listActiveDevices(authSession.id),
+      network: getNetworkAddresses(PORT),
+      agentInfo: acp.agentInfo,
+      knownConfigOptions: catalog.configOptions,
+      modelCatalog: catalog,
+    });
+  }
+
+  if (p === '/api/settings' && method === 'POST') {
+    const body = await readJsonBody(req, 65536);
+    const patch = {};
+    if (typeof body.defaultCwd === 'string' && body.defaultCwd.trim()) patch.defaultCwd = body.defaultCwd.trim();
+    if (typeof body.defaultMode === 'string') patch.defaultMode = body.defaultMode;
+    if (typeof body.autoApprovePermissions === 'boolean') patch.autoApprovePermissions = body.autoApprovePermissions;
+    if (typeof body.showDispatchButton === 'boolean') patch.showDispatchButton = body.showDispatchButton;
+    if (typeof body.desktopSendMode === 'string' && (body.desktopSendMode === 'handoff' || body.desktopSendMode === 'dispatch')) {
+      patch.desktopSendMode = body.desktopSendMode;
+    }
+    if (typeof body.runningSendPolicy === 'string' && (body.runningSendPolicy === 'queue' || body.runningSendPolicy === 'interrupt')) {
+      patch.runningSendPolicy = body.runningSendPolicy;
+    }
+    if (typeof body.defaultModel === 'string') patch.defaultModel = body.defaultModel;
+    if (typeof body.defaultThoughtLevel === 'string') patch.defaultThoughtLevel = body.defaultThoughtLevel;
+    if (Array.isArray(body.pinnedWorkspaces)) patch.pinnedWorkspaces = body.pinnedWorkspaces.slice(0, 30);
+    if (Array.isArray(body.customPrompts)) patch.customPrompts = body.customPrompts.slice(0, 30);
+    if (Array.isArray(body.quickPhrases)) patch.quickPhrases = body.quickPhrases.slice(0, 12);
+    if (body.bark && typeof body.bark === 'object') {
+      patch.bark = {
+        enabled: Boolean(body.bark.enabled),
+        url: String(body.bark.url || '').trim(),
+        notifyOnComplete: body.bark.notifyOnComplete !== false,
+        notifyOnPermission: body.bark.notifyOnPermission !== false,
+        sound: String(body.bark.sound || 'bell').trim(),
+      };
+    }
+    saveConfig(patch);
+    if (typeof patch.autoApprovePermissions === 'boolean') {
+      acp.setGlobalAutoApprove(patch.autoApprovePermissions);
+    }
+    if (typeof patch.defaultMode === 'string' && patch.defaultMode) {
+      await acp.setGlobalMode(patch.defaultMode).catch(() => {});
+    }
+    const catalog = acp.getModelCatalog();
+    return sendJson(res, 200, {
+      ok: true,
+      config: getPublicConfig(),
+      knownConfigOptions: catalog.configOptions,
+      modelCatalog: catalog,
+    });
+  }
+
+  if (p === '/api/settings/pin' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    setPin(body.newPin);
+    if (body.revokeOthers) revokeAllOtherSessions(authSession.id);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (p === '/api/settings/devices/revoke' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    if (body.allOthers) revokeAllOtherSessions(authSession.id);
+    else if (body.sessionId) revokeSession(body.sessionId);
+    return sendJson(res, 200, { ok: true, devices: listActiveDevices(authSession.id) });
+  }
+
+  if (p === '/api/settings/bark/test' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    const resBark = await testBark(body.url || getConfig().bark?.url, body.sound || getConfig().bark?.sound);
+    return sendJson(res, 200, resBark);
+  }
+
+  if (p === '/api/usage' && method === 'GET') {
+    const force = urlObj.searchParams.get('force') === '1';
+    const data = await acp.getQuotaUsage(force);
+    return sendJson(res, 200, data);
+  }
+
+  // --- Shared Workbench (Plugins Chinese Catalog + Shared Prompt Templates) ---
+  if (p === '/api/workbench/state' && method === 'GET') {
+    const cwdParam = urlObj.searchParams.get('cwd') || getConfig().defaultCwd || '';
+    return sendJson(res, 200, getWorkbenchState(cwdParam));
+  }
+
+  if (p === '/api/workbench/config' && method === 'POST') {
+    const body = await readJsonBody(req, 65536);
+    saveSharedWorkbenchConfig(body || {});
+    const cwdParam = String(body?.cwd || getConfig().defaultCwd || '');
+    return sendJson(res, 200, { ok: true, state: getWorkbenchState(cwdParam) });
+  }
+
+  // --- Module A: ACP Sessions ---
+  if (p === '/api/sessions' && method === 'GET') {
+    const rawSessions = await acp.listSavedSessions();
+    const annCache = loadAnnotationsCache();
+    const links = loadHandoffLinks();
+    const sessions = rawSessions.map((s) => {
+      const ann = annCache[s.sessionId] || {};
+      const swSnap = getBrainSwarmSnapshot(s.sessionId);
+      const isLiveLan = s.status === 'running' || s.status === 'awaiting_permission';
+      const rawLanTitle = ann.title || swSnap?.summary?.title || s.title;
+      const zhLanTitle = translatePrismTitle(rawLanTitle);
+      return {
+        ...s,
+        title: zhLanTitle,
+        originalTitle: rawLanTitle !== zhLanTitle ? rawLanTitle : '',
+        pinned: Boolean(ann.pinned),
+        starred: Boolean(ann.starred),
+        archived: Boolean(ann.archived),
+        linkedDesktopId: links.lanToDesktop[s.sessionId] || '',
+        hasSwarm: Boolean(swSnap),
+        swarmSummary: swSnap ? {
+          ...swSnap.summary,
+          isLive: Boolean(isLiveLan || swSnap.isRecentlyActive),
+          source: swSnap.source,
+        } : null,
+      };
+    });
+    return sendJson(res, 200, {
+      sessions,
+      pendingPermissions: acp.getAllPendingPermissions(),
+    });
+  }
+
+  if (p === '/api/sessions' && method === 'POST') {
+    const body = await readJsonBody(req, 16384);
+    const session = await acp.createSession({
+      cwd: body.cwd,
+      modeId: body.modeId,
+      modelId: body.modelId,
+      thoughtLevel: body.thoughtLevel,
+    });
+    return sendJson(res, 200, { ok: true, session });
+  }
+
+  let m;
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)$/)) && method === 'GET') {
+    const sid = decodeURIComponent(m[1]);
+    const cwdHint = urlObj.searchParams.get('cwd') || '';
+    const session = await acp.loadSession(sid, cwdHint);
+    const swSnap = getBrainSwarmSnapshot(sid);
+    if (swSnap) {
+      desktopWatcher.watch(sid);
+      session.swarm = swSnap.swarm;
+    }
+    return sendJson(res, 200, { ok: true, session });
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/swarm$/)) && method === 'GET') {
+    const sid = decodeURIComponent(m[1]);
+    const swSnap = getBrainSwarmSnapshot(sid);
+    if (swSnap) desktopWatcher.watch(sid);
+    return sendJson(res, 200, { ok: true, swarm: swSnap?.swarm || null });
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)$/)) && method === 'DELETE') {
+    const sid = decodeURIComponent(m[1]);
+    await acp.closeSession(sid);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/prompt$/)) && method === 'POST') {
+    const sid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 24 * 1024 * 1024);
+    const payload = {
+      text: body.text || '',
+      attachments: body.attachments || [],
+    };
+    const result = body.interrupt
+      ? await acp.interruptAndSendPrompt(sid, payload)
+      : await acp.sendPrompt(sid, payload);
+    return sendJson(res, 200, result);
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/btw$/)) && method === 'POST') {
+    const sid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 65536);
+    const ctx = acp.buildBtwContextFromSession(sid);
+    const result = await acp.runBtwQuestion({
+      targetKind: 'lan',
+      targetId: sid,
+      cwd: body.cwd || ctx.cwd,
+      question: body.question || '',
+      contextText: ctx.contextText,
+      modelId: body.modelId || '',
+      thoughtLevel: body.thoughtLevel || '',
+    });
+    return sendJson(res, 200, result);
+  }
+
+  if ((m = p.match(/^\/api\/btw\/([^/]+)\/cancel$/)) && method === 'POST') {
+    const btwId = decodeURIComponent(m[1]);
+    const result = await acp.cancelBtw(btwId);
+    return sendJson(res, 200, result);
+  }
+
+  if (p === '/api/btw/thread' && method === 'GET') {
+    const kind = urlObj.searchParams.get('kind') === 'desktop' ? 'desktop' : 'lan';
+    const id = urlObj.searchParams.get('id') || '';
+    const entries = id ? acp.getBtwThreadWithLive(kind, id) : [];
+    return sendJson(res, 200, { ok: true, kind, id, entries });
+  }
+
+  if (p === '/api/btw/thread/merge' && method === 'POST') {
+    const body = await readJsonBody(req, 16384);
+    const kind = body.kind === 'desktop' ? 'desktop' : 'lan';
+    const id = String(body.id || '');
+    const entries = markBtwEntriesMerged(kind, id, body.btwIds || []);
+    return sendJson(res, 200, { ok: true, entries });
+  }
+
+  if (p === '/api/btw/thread' && method === 'DELETE') {
+    const kind = urlObj.searchParams.get('kind') === 'desktop' ? 'desktop' : 'lan';
+    const id = urlObj.searchParams.get('id') || '';
+    const btwId = urlObj.searchParams.get('btwId') || '';
+    const entries = deleteBtwThreadEntry(kind, id, btwId);
+    return sendJson(res, 200, { ok: true, entries });
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/cancel$/)) && method === 'POST') {
+    const sid = decodeURIComponent(m[1]);
+    const result = await acp.cancelSession(sid);
+    return sendJson(res, 200, result);
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/mode$/)) && method === 'POST') {
+    const sid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 8192);
+    const result = await acp.setSessionMode(sid, body.modeId);
+    return sendJson(res, 200, result);
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/auto-approve$/)) && method === 'POST') {
+    const sid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 8192);
+    const result = acp.setSessionAutoApprove(sid, body.enabled);
+    return sendJson(res, 200, result);
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/annotations$/)) && method === 'POST') {
+    const sid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 16384);
+    const saved = upsertAnnotation(sid, body.annotations || {});
+    return sendJson(res, 200, { ok: true, annotations: saved });
+  }
+
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/config$/)) && method === 'POST') {
+    const sid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 8192);
+    const result = await acp.setConfigOption(sid, body.configId, body.value);
+    return sendJson(res, 200, result);
+  }
+
+  if (p === '/api/permissions/respond' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    const result = acp.respondPermission(body.reqKey, body.optionId);
+    return sendJson(res, 200, result);
+  }
+
+  // --- Module B: Desktop Mirror + SQLite + FTS + Swarm + Handoff + Dispatch + Update ---
+  if (p === '/api/desktop/conversations' && method === 'GET') {
+    const limit = Math.min(200, Number(urlObj.searchParams.get('limit') || 150));
+    const includeArchived = urlObj.searchParams.get('archived') === '1';
+    const searchQuery = urlObj.searchParams.get('q') || '';
+    const data = await listDesktopConversations(limit, { includeArchived, searchQuery });
+    // Sync live ACP session running state onto CLI-originated Swarms too
+    for (const c of data.conversations || []) {
+      const mem = acp.sessions.get(c.id);
+      if (mem && (mem.status === 'running' || mem.status === 'awaiting_permission')) {
+        c.isActive = true;
+        c.runState = 'RUN_STATE_RUNNING';
+        if (c.swarmSummary) c.swarmSummary.isLive = true;
+      }
+    }
+    return sendJson(res, 200, data);
+  }
+
+  if ((m = p.match(/^\/api\/desktop\/conversations\/([^/]+)$/)) && method === 'GET') {
+    const cid = decodeURIComponent(m[1]);
+    desktopWatcher.watch(cid);
+    const conv = await getDesktopConversation(cid);
+    let linkedSession = null;
+    if (conv.linkedLanSessionId) {
+      const memSess = acp.sessions.get(conv.linkedLanSessionId);
+      if (memSess) {
+        linkedSession = acp.serializeSession(memSess);
+      } else if (urlObj.searchParams.get('includeLinked') === '1') {
+        try {
+          linkedSession = await acp.loadSession(conv.linkedLanSessionId, conv.workspacePath || '');
+        } catch {}
+      }
+    }
+    return sendJson(res, 200, { conversation: conv, linkedSession });
+  }
+
+  if ((m = p.match(/^\/api\/desktop\/conversations\/([^/]+)\/annotations$/)) && method === 'POST') {
+    const cid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 16384);
+    const resUpd = await updateDesktopConversation(cid, body.annotations || {});
+    return sendJson(res, 200, resUpd);
+  }
+
+  if ((m = p.match(/^\/api\/desktop\/conversations\/([^/]+)\/artifact$/)) && method === 'GET') {
+    const cid = decodeURIComponent(m[1]);
+    const rel = urlObj.searchParams.get('name') || '';
+    const full = resolveDesktopArtifact(cid, rel);
+    if (urlObj.searchParams.get('raw') === '1') {
+      return serveStaticFile(res, full);
+    }
+    return sendJson(res, 200, readFilePreview(full));
+  }
+
+  if ((m = p.match(/^\/api\/desktop\/conversations\/([^/]+)\/handoff$/)) && method === 'POST') {
+    const cid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 24 * 1024 * 1024);
+    const existingLanId = getLinkedLanSession(cid);
+    const convInfo = await getDesktopConversation(cid);
+    const preferredCwd = body.cwd
+      || (convInfo.workspacePath && fs.existsSync(convInfo.workspacePath) ? convInfo.workspacePath : '')
+      || getConfig().defaultCwd;
+
+    let session = null;
+    let reused = false;
+    if (existingLanId) {
+      try {
+        session = await acp.loadSession(existingLanId, preferredCwd);
+        reused = true;
+      } catch {
+        session = null;
+      }
+    }
+
+    let promptToSend = String(body.followUp || '').trim();
+    if (!session) {
+      const built = await buildHandoffPrompt(cid, promptToSend);
+      promptToSend = built.prompt;
+      session = await acp.createSession({
+        cwd: preferredCwd,
+        modelId: body.modelId || undefined,
+        thoughtLevel: body.thoughtLevel || undefined,
+      });
+      setHandoffLink(cid, session.id);
+    } else {
+      if (body.modelId) {
+        await acp.setConfigOption(session.id, 'model', body.modelId).catch(() => {});
+      }
+      if (body.thoughtLevel) {
+        await acp.setConfigOption(session.id, 'thought_level', body.thoughtLevel).catch(() => {});
+      }
+    }
+
+    let sendRes = null;
+    if (body.autoSend !== false && (promptToSend || (body.attachments && body.attachments.length > 0))) {
+      const payload = {
+        text: promptToSend,
+        attachments: body.attachments || [],
+      };
+      sendRes = body.interrupt
+        ? await acp.interruptAndSendPrompt(session.id, payload)
+        : await acp.sendPrompt(session.id, payload);
+    }
+    // Always re-serialize live session AFTER sendPrompt so returned items include the newly pushed userItem!
+    const liveMem = acp.sessions.get(session.id);
+    const freshSession = liveMem ? acp.serializeSession(liveMem) : session;
+    return sendJson(res, 200, {
+      ok: true,
+      session: freshSession,
+      desktopId: cid,
+      reused,
+      userItem: sendRes?.item || null,
+    });
+  }
+
+  if ((m = p.match(/^\/api\/desktop\/conversations\/([^/]+)\/btw$/)) && method === 'POST') {
+    const cid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 65536);
+    const linkedId = getLinkedLanSession(cid);
+    const linkedMem = linkedId ? acp.sessions.get(linkedId) : null;
+    const ctx = await buildBtwContextFromDesktop(cid, linkedMem);
+    const result = await acp.runBtwQuestion({
+      targetKind: 'desktop',
+      targetId: cid,
+      cwd: body.cwd || ctx.cwd,
+      question: body.question || '',
+      contextText: ctx.contextText,
+      modelId: body.modelId || '',
+      thoughtLevel: body.thoughtLevel || '',
+    });
+    return sendJson(res, 200, result);
+  }
+
+  if (p === '/api/desktop/bridge/status' && method === 'GET') {
+    const status = await getDesktopBridgeStatus();
+    return sendJson(res, 200, status);
+  }
+
+  if (p === '/api/desktop/dispatch' && method === 'POST') {
+    const body = await readJsonBody(req, 65536);
+    const result = await dispatchToDesktop(body);
+    return sendJson(res, result.ok ? 200 : 503, result);
+  }
+
+  // --- Workspace FS & Uploads ---
+  if (p === '/api/fs/list' && method === 'GET') {
+    const dir = urlObj.searchParams.get('path') || getConfig().defaultCwd;
+    const showHidden = urlObj.searchParams.get('hidden') === '1';
+    const dirsOnly = urlObj.searchParams.get('dirsOnly') === '1';
+    const result = listDirectory(dir, { showHidden, dirsOnly });
+    return sendJson(res, 200, result);
+  }
+
+  if (p === '/api/fs/read' && method === 'GET') {
+    const target = urlObj.searchParams.get('path') || '';
+    const result = readFilePreview(target);
+    return sendJson(res, 200, result);
+  }
+
+  if (p === '/api/fs/raw' && method === 'GET') {
+    const target = urlObj.searchParams.get('path') || '';
+    return serveStaticFile(res, path.resolve(target));
+  }
+
+  if (p === '/api/upload' && method === 'POST') {
+    const body = await readJsonBody(req, 24 * 1024 * 1024);
+    const att = saveUpload(body);
+    return sendJson(res, 200, { ok: true, attachment: att });
+  }
+
+  if ((m = p.match(/^\/api\/uploads\/([^/]+)$/)) && method === 'GET') {
+    const full = resolveUploadPath(decodeURIComponent(m[1]));
+    return serveStaticFile(res, full);
+  }
+
+  return sendJson(res, 404, { ok: false, error: `未知接口: ${method} ${p}` });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    if (urlObj.pathname.startsWith('/api/')) {
+      await handleApi(req, res, urlObj);
+      return;
+    }
+
+    let relPath = urlObj.pathname === '/' ? '/index.html' : urlObj.pathname;
+    relPath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
+    const fullPath = path.resolve(PUBLIC_DIR, '.' + relPath);
+    if (!fullPath.startsWith(PUBLIC_DIR)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+      serveStaticFile(res, fullPath);
+    } else {
+      serveStaticFile(res, path.join(PUBLIC_DIR, 'index.html'));
+    }
+  } catch (err) {
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, error: err?.message || '服务器内部错误' });
+    } else {
+      try { res.end(); } catch {}
+    }
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  const addrs = getNetworkAddresses(PORT);
+  console.log(`[antigravity-lan v${APP_VERSION}] 服务已启动 -> ${addrs.localhost}`);
+  for (const l of addrs.lan) console.log(`[antigravity-lan] 局域网 Wi-Fi -> ${l.url}`);
+  for (const t of addrs.tailscale) console.log(`[antigravity-lan] Tailscale    -> ${t.url}`);
+});
