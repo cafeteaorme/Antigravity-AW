@@ -70,6 +70,78 @@ function extractTextFromContent(content) {
   return '';
 }
 
+function isGenericPlaceholderTitle(t = '') {
+  const s = String(t || '').trim();
+  return !s || s === '新对话' || s === '(未命名会话)' || s.startsWith('新对话 · ');
+}
+
+function normalizeStepsList(raw) {
+  if (!raw) return [];
+  let arr = raw;
+  if (typeof arr === 'string') {
+    try { arr = JSON.parse(arr); } catch { return []; }
+  }
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const title = String(item.title || item.content || item.label || '').trim();
+      if (!title) return null;
+      const rawSt = String(item.status || 'pending').toLowerCase();
+      const status = rawSt === 'completed' || rawSt === 'done'
+        ? 'done'
+        : (rawSt === 'in_progress' || rawSt === 'running' || rawSt === 'active')
+          ? 'in_progress'
+          : (rawSt === 'failed' || rawSt === 'error')
+            ? 'failed'
+            : rawSt === 'skipped'
+              ? 'skipped'
+              : 'pending';
+      return { title, status };
+    })
+    .filter(Boolean);
+}
+
+function extractStepsFromToolArgs(args) {
+  if (!args) return [];
+  let obj = args;
+  if (typeof obj === 'string') {
+    try { obj = JSON.parse(obj); } catch { return []; }
+  }
+  if (!obj || typeof obj !== 'object') return [];
+  return normalizeStepsList(obj.steps || obj.entries || null);
+}
+
+function computeSessionModelId(sess) {
+  if (!sess) return '';
+  const opts = Array.isArray(sess.configOptions) ? sess.configOptions : [];
+  const modelVal = opts.find((o) => o.id === 'model')?.currentValue || sess.modelId || '';
+  const thoughtVal = opts.find((o) => o.id === 'thought_level')?.currentValue || '';
+  if (!modelVal) return '';
+  if (thoughtVal && !/orchestrator/i.test(modelVal) && !/-(low|medium|high|xhigh)$/i.test(modelVal)) {
+    return `${modelVal}-${thoughtVal}`;
+  }
+  return modelVal;
+}
+
+function hasSessionPendingQuestion(sess) {
+  if (!sess || !Array.isArray(sess.items) || sess.items.length === 0) return false;
+  for (let i = sess.items.length - 1; i >= 0; i--) {
+    const it = sess.items[i];
+    if (it.type === 'user') return false;
+    if (it.type === 'question') return it.status === 'pending';
+  }
+  return false;
+}
+
+function computeSessionAttentionState(sess) {
+  if (!sess) return 'idle';
+  if (sess.status === 'awaiting_permission') return 'awaiting_permission';
+  if (sess.status === 'running') return 'running';
+  if (hasSessionPendingQuestion(sess)) return 'awaiting_confirm';
+  return 'idle';
+}
+
 export class AcpManager extends EventEmitter {
   constructor() {
     super();
@@ -339,10 +411,14 @@ export class AcpManager extends EventEmitter {
   _getOrCreateSessionRecord(sessionId, meta = {}) {
     let sess = this.sessions.get(sessionId);
     if (!sess) {
+      const initialTitle = meta.title || '新对话';
       sess = {
         id: sessionId,
         cwd: meta.cwd || getConfig().defaultCwd,
-        title: meta.title || '新对话',
+        title: initialTitle,
+        titleIsProvisional: typeof meta.titleIsProvisional === 'boolean'
+          ? meta.titleIsProvisional
+          : isGenericPlaceholderTitle(initialTitle),
         status: 'idle',
         modeId: meta.modeId || 'auto',
         autoApprove: meta.autoApprove ?? (getConfig().autoApprovePermissions !== false),
@@ -351,6 +427,7 @@ export class AcpManager extends EventEmitter {
         models: meta.models || null,
         modes: meta.modes || null,
         commands: [],
+        steps: [],
         usage: { used: 0, size: 1048576 },
         items: [],
         updatedAt: new Date().toISOString(),
@@ -359,6 +436,43 @@ export class AcpManager extends EventEmitter {
       this.sessions.set(sessionId, sess);
     }
     return sess;
+  }
+
+  setSessionTitle(sessionId, title) {
+    const clean = String(title || '').trim();
+    if (!clean) return;
+    const sess = this.sessions.get(sessionId);
+    if (sess) {
+      sess.title = clean;
+      sess.titleIsProvisional = false;
+      this.emit('event', { type: 'session_meta', sessionId, title: sess.title });
+    }
+  }
+
+  syncAuthoritativeTitle(sessionId, title) {
+    const clean = String(title || '').trim();
+    if (!clean || isGenericPlaceholderTitle(clean)) return;
+    const sess = this.sessions.get(sessionId);
+    if (sess && sess.title !== clean) {
+      sess.title = clean;
+      sess.titleIsProvisional = false;
+      this.emit('event', { type: 'session_meta', sessionId, title: sess.title });
+    }
+  }
+
+  async _refreshSessionTitleFromList(sessionId) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess || !this.ready) return;
+    try {
+      const res = await this._rpc('session/list', {}, 8000);
+      const hit = (res?.sessions || []).find((s) => s.sessionId === sessionId);
+      const remoteTitle = String(hit?.title || '').trim();
+      if (remoteTitle && !isGenericPlaceholderTitle(remoteTitle) && (sess.titleIsProvisional || sess.title !== remoteTitle)) {
+        sess.title = remoteTitle;
+        sess.titleIsProvisional = false;
+        this.emit('event', { type: 'session_meta', sessionId, title: sess.title });
+      }
+    } catch {}
   }
 
   _pushItem(sess, item) {
@@ -426,8 +540,10 @@ export class AcpManager extends EventEmitter {
     }
 
     if (kind === 'session_info_update') {
-      if (u.title) {
-        sess.title = u.title;
+      const incoming = String(u.title || '').trim();
+      if (incoming && !isGenericPlaceholderTitle(incoming)) {
+        sess.title = incoming;
+        sess.titleIsProvisional = false;
         this.emit('event', { type: 'session_meta', sessionId, title: sess.title });
       }
       return;
@@ -532,7 +648,7 @@ export class AcpManager extends EventEmitter {
 
       // First-class handling for ask_question (/grill-me interactive cards)
       const existingQ = sess.items.find((it) => it.type === 'question' && it.toolCallId === tcId);
-      const isAskQ = isQuestionToolName(u.name) || Boolean(existingQ);
+      const isAskQ = isQuestionToolName(u.name, u.args || u.rawInput) || Boolean(existingQ);
       if (isAskQ) {
         const parsedQs = parseAskQuestionPayload(u.args, u.rawInput);
         if (parsedQs.length > 0 || existingQ) {
@@ -561,9 +677,19 @@ export class AcpManager extends EventEmitter {
             });
           }
           if (!sess._replaying) {
-            this.emit('event', { type: 'question', sessionId, item: qItem });
+            this.emit('event', { type: 'question', sessionId, item: qItem, attentionState: computeSessionAttentionState(sess) });
           }
           return;
+        }
+      }
+
+      if (u.name === 'update_steps') {
+        const parsedSteps = extractStepsFromToolArgs(u.args || u.rawInput);
+        if (parsedSteps.length > 0) {
+          sess.steps = parsedSteps;
+          if (!sess._replaying) {
+            this.emit('event', { type: 'session_meta', sessionId, steps: sess.steps });
+          }
         }
       }
 
@@ -603,6 +729,10 @@ export class AcpManager extends EventEmitter {
 
     if (kind === 'plan' && Array.isArray(u.entries)) {
       this._closeStreamingTail(sess);
+      const parsedSteps = normalizeStepsList(u.entries);
+      if (parsedSteps.length > 0) {
+        sess.steps = parsedSteps;
+      }
       let existing = sess.items.findLast?.((it) => it.type === 'plan');
       if (existing) {
         existing.entries = u.entries;
@@ -617,7 +747,7 @@ export class AcpManager extends EventEmitter {
         });
       }
       if (!sess._replaying) {
-        this.emit('event', { type: 'plan', sessionId, item: existing });
+        this.emit('event', { type: 'plan', sessionId, item: existing, steps: sess.steps });
       }
     }
   }
@@ -812,13 +942,28 @@ export class AcpManager extends EventEmitter {
           ? mem.updatedAt
           : (s.updatedAt || mem?.updatedAt || '');
         const latestIso = resolveLatestActivity(s.sessionId, rawUpdated);
+        const remoteTitle = String(s.title || '').trim();
+        // If ACP/backend produced a real title while mem still held a provisional placeholder, upgrade mem immediately!
+        if (mem && mem.titleIsProvisional && remoteTitle && !isGenericPlaceholderTitle(remoteTitle)) {
+          mem.title = remoteTitle;
+          mem.titleIsProvisional = false;
+        }
+        const resolvedTitle = (mem && !mem.titleIsProvisional && !isGenericPlaceholderTitle(mem.title))
+          ? mem.title
+          : (!isGenericPlaceholderTitle(remoteTitle) ? remoteTitle : (mem?.title || '(未命名会话)'));
+        const pendingQ = mem ? hasSessionPendingQuestion(mem) : false;
+        const attentionState = mem ? computeSessionAttentionState(mem) : 'idle';
         return {
           sessionId: s.sessionId,
           cwd: safeDecodeUri(s.cwd || ''),
-          title: mem?.title || s.title || '(未命名会话)',
+          title: resolvedTitle,
+          titleIsProvisional: Boolean(mem?.titleIsProvisional && isGenericPlaceholderTitle(remoteTitle)),
+          modelId: mem ? computeSessionModelId(mem) : '',
           updatedAt: latestIso,
           lastActivityAt: latestIso,
           status: mem?.status || 'idle',
+          hasPendingQuestion: pendingQ,
+          attentionState,
           loaded: Boolean(mem),
         };
       });
@@ -832,9 +977,13 @@ export class AcpManager extends EventEmitter {
           sessionId: mem.id,
           cwd: mem.cwd,
           title: mem.title,
+          titleIsProvisional: Boolean(mem.titleIsProvisional),
+          modelId: computeSessionModelId(mem),
           updatedAt: mem.updatedAt,
           lastActivityAt: mem.updatedAt,
           status: mem.status,
+          hasPendingQuestion: hasSessionPendingQuestion(mem),
+          attentionState: computeSessionAttentionState(mem),
           loaded: true,
         });
       }
@@ -842,7 +991,7 @@ export class AcpManager extends EventEmitter {
     return list;
   }
 
-  async createSession({ cwd, modeId, modelId, thoughtLevel } = {}) {
+  async createSession({ cwd, title = '', modeId, modelId, thoughtLevel } = {}) {
     await this.ensureStarted();
     const cfg = getConfig();
     const targetCwd = path.resolve(cwd || cfg.defaultCwd || HOME);
@@ -852,9 +1001,11 @@ export class AcpManager extends EventEmitter {
 
     const res = await this._rpc('session/new', { cwd: targetCwd, mcpServers: [] }, 25000);
     const sessionId = res.sessionId;
+    const cleanTitle = String(title || '').trim();
     const sess = this._getOrCreateSessionRecord(sessionId, {
       cwd: targetCwd,
-      title: `新对话 · ${path.basename(targetCwd) || targetCwd}`,
+      title: cleanTitle || '新对话',
+      titleIsProvisional: !cleanTitle,
       models: res.models || null,
       modes: res.modes || null,
       configOptions: res.configOptions || [],
@@ -898,18 +1049,25 @@ export class AcpManager extends EventEmitter {
       return this.serializeSession(existing);
     }
 
-    // Find cwd from session/list if not provided
+    // Find cwd & saved title from session/list
     let targetCwd = cwdHint ? safeDecodeUri(cwdHint) : '';
-    if (!targetCwd) {
+    let savedTitle = '';
+    try {
       const saved = await this.listSavedSessions();
       const hit = saved.find((s) => s.sessionId === sessionId);
-      targetCwd = hit?.cwd || getConfig().defaultCwd || HOME;
-    }
+      if (!targetCwd) targetCwd = hit?.cwd || '';
+      if (hit?.title && !isGenericPlaceholderTitle(hit.title)) savedTitle = hit.title;
+    } catch {}
+    if (!targetCwd) targetCwd = getConfig().defaultCwd || HOME;
     if (!fs.existsSync(targetCwd)) {
       targetCwd = HOME;
     }
 
-    const sess = this._getOrCreateSessionRecord(sessionId, { cwd: targetCwd });
+    const sess = this._getOrCreateSessionRecord(sessionId, {
+      cwd: targetCwd,
+      title: savedTitle || '新对话',
+      titleIsProvisional: !savedTitle,
+    });
     sess._replaying = true;
     sess.items = [];
     try {
@@ -1037,6 +1195,12 @@ export class AcpManager extends EventEmitter {
     if (sess && Array.isArray(res?.configOptions)) {
       sess.configOptions = res.configOptions;
       this._rememberConfigOptions(res.configOptions);
+      this.emit('event', {
+        type: 'session_meta',
+        sessionId,
+        configOptions: sess.configOptions,
+        modelId: computeSessionModelId(sess),
+      });
     }
     return { ok: true, configOptions: res?.configOptions || sess?.configOptions || [] };
   }
@@ -1100,13 +1264,18 @@ export class AcpManager extends EventEmitter {
       ts: Date.now(),
     });
 
-    if (sess.title.startsWith('新对话') && String(text).trim()) {
-      sess.title = String(text).trim().replace(/\s+/g, ' ').slice(0, 40);
+    if ((sess.titleIsProvisional || isGenericPlaceholderTitle(sess.title)) && String(text).trim()) {
+      const cleaned = String(text).trim().replace(/^\/[a-z0-9_-]+\s*/i, '').replace(/\s+/g, ' ').slice(0, 40);
+      if (cleaned) {
+        sess.title = cleaned;
+        // Keep provisional = true so backend/Desktop AI-generated summary seamlessly replaces it once ready
+        sess.titleIsProvisional = true;
+      }
     }
 
     sess.status = 'running';
     this.emit('event', { type: 'user_message', sessionId, item: userItem, title: sess.title });
-    this.emit('event', { type: 'session_state', sessionId, status: 'running' });
+    this.emit('event', { type: 'session_state', sessionId, status: 'running', attentionState: 'running' });
 
     const startedAt = Date.now();
     // Run asynchronously so HTTP POST returns immediately while SSE streams updates
@@ -1119,6 +1288,7 @@ export class AcpManager extends EventEmitter {
         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
         const pendingQ = [...sess.items].reverse().find((it) => it.type === 'question' && it.status === 'pending');
         const hiddenEchoIds = sess.items.filter((it) => it.type === 'assistant' && it.isQuestionEcho).map((it) => it.id);
+        const nextAttention = computeSessionAttentionState(sess);
         this.emit('event', {
           type: 'turn_done',
           sessionId,
@@ -1126,8 +1296,18 @@ export class AcpManager extends EventEmitter {
           usage: result?.usage || null,
           elapsedSec,
           hiddenEchoIds,
+          hasPendingQuestion: Boolean(pendingQ),
+          attentionState: nextAttention,
         });
-        this.emit('event', { type: 'session_state', sessionId, status: 'idle' });
+        this.emit('event', { type: 'session_state', sessionId, status: 'idle', attentionState: nextAttention, hasPendingQuestion: Boolean(pendingQ) });
+
+        // Poll ACP session/list briefly after turn completes so auto-generated title propagates immediately
+        if (sess.titleIsProvisional) {
+          setTimeout(() => this._refreshSessionTitleFromList(sessionId), 900);
+          setTimeout(() => {
+            if (sess.titleIsProvisional) this._refreshSessionTitleFromList(sessionId);
+          }, 3500);
+        }
 
         const cfg = getConfig();
         if (cfg.bark?.enabled && cfg.bark?.notifyOnComplete !== false && (elapsedSec >= 3 || pendingQ)) {
@@ -1425,18 +1605,23 @@ export class AcpManager extends EventEmitter {
 
   serializeSession(sess) {
     const pendingPermissions = [...this.pendingPermissions.values()].filter((p) => p.sessionId === sess.id);
+    const pendingQ = hasSessionPendingQuestion(sess);
     return {
       id: sess.id,
       cwd: sess.cwd,
       title: sess.title,
+      titleIsProvisional: Boolean(sess.titleIsProvisional),
       status: sess.status,
+      hasPendingQuestion: pendingQ,
+      attentionState: computeSessionAttentionState(sess),
       modeId: sess.modeId,
       autoApprove: sess.autoApprove !== false,
-      modelId: sess.modelId,
+      modelId: computeSessionModelId(sess) || sess.modelId,
       configOptions: sess.configOptions,
       models: sess.models,
       modes: sess.modes,
       commands: sess.commands,
+      steps: Array.isArray(sess.steps) ? sess.steps : [],
       usage: sess.usage,
       items: sess.items.map(({ _streaming, ...rest }) => rest),
       pendingPermissions,

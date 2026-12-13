@@ -28,6 +28,8 @@ import { AcpManager } from './acp-manager.mjs';
 import {
   listDesktopConversations,
   getDesktopConversation,
+  getDesktopMetaSnapshot,
+  peekBrainTranscriptMeta,
   getBrainSwarmSnapshot,
   resolveDesktopArtifact,
   buildHandoffPrompt,
@@ -183,7 +185,7 @@ function serveStaticFile(res, filePath) {
 }
 
 const PKG_JSON = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
-const APP_VERSION = String(PKG_JSON.version || '2.7.0');
+const APP_VERSION = String(PKG_JSON.version || '2.8.0');
 const CHANGELOG_PATH = path.resolve(__dirname, '..', 'CHANGELOG.md');
 let changelogCache = { mtimeMs: 0, payload: null };
 
@@ -518,22 +520,62 @@ async function handleApi(req, res, urlObj) {
 
   // --- Module A: ACP Sessions ---
   if (p === '/api/sessions' && method === 'GET') {
-    const rawSessions = await acp.listSavedSessions();
+    const [rawSessions, deskSnap] = await Promise.all([
+      acp.listSavedSessions(),
+      getDesktopMetaSnapshot().catch(() => ({ metaMap: new Map(), online: false, sqlIdx: { summaryById: new Map() } })),
+    ]);
     const annCache = loadAnnotationsCache();
     const links = loadHandoffLinks();
     const sessions = rawSessions.map((s) => {
       const ann = annCache[s.sessionId] || {};
+      const deskMeta = deskSnap.metaMap.get(s.sessionId) || null;
+      const sqlRec = deskSnap.sqlIdx?.summaryById?.get(s.sessionId) || null;
       const swSnap = getBrainSwarmSnapshot(s.sessionId);
       const isLiveLan = s.status === 'running' || s.status === 'awaiting_permission';
-      const rawLanTitle = ann.title || swSnap?.summary?.title || s.title;
+
+      const rawLanTitle = (ann.titleManual && ann.title)
+        || (deskSnap.online && deskMeta?.title)
+        || sqlRec?.title
+        || swSnap?.summary?.title
+        || (!s.titleIsProvisional ? s.title : '')
+        || ann.title
+        || s.title;
+      if (s.loaded && rawLanTitle && rawLanTitle !== s.title && !/^新对话|^\(未命名会话\)/.test(rawLanTitle)) {
+        acp.syncAuthoritativeTitle(s.sessionId, rawLanTitle);
+      }
       const zhLanTitle = translatePrismTitle(rawLanTitle);
+
+      let modelId = s.modelId || '';
+      let hasPendingQuestion = Boolean(s.hasPendingQuestion);
+      if (!s.loaded || !modelId) {
+        const tailMeta = peekBrainTranscriptMeta(s.sessionId);
+        if (!modelId && tailMeta.model) modelId = tailMeta.model;
+        if (!s.loaded && tailMeta.hasPendingQuestion) hasPendingQuestion = true;
+      }
+      const attentionState = s.status === 'awaiting_permission'
+        ? 'awaiting_permission'
+        : s.status === 'running'
+          ? 'running'
+          : hasPendingQuestion
+            ? 'awaiting_confirm'
+            : 'idle';
+
+      const pinned = deskSnap.online && deskMeta ? Boolean(deskMeta.pinned) : Boolean(ann.pinned);
+      const starred = deskSnap.online && deskMeta ? Boolean(deskMeta.starred) : Boolean(ann.starred);
+      const archived = deskSnap.online && deskMeta
+        ? Boolean(deskMeta.archived)
+        : (typeof ann.archived === 'boolean' ? ann.archived : Boolean(sqlRec?.archivedFromDb));
+
       return {
         ...s,
         title: zhLanTitle,
         originalTitle: rawLanTitle !== zhLanTitle ? rawLanTitle : '',
-        pinned: Boolean(ann.pinned),
-        starred: Boolean(ann.starred),
-        archived: Boolean(ann.archived),
+        modelId,
+        hasPendingQuestion,
+        attentionState,
+        pinned,
+        starred,
+        archived,
         linkedDesktopId: links.lanToDesktop[s.sessionId] || '',
         hasSwarm: Boolean(swSnap),
         swarmSummary: swSnap ? {
@@ -553,6 +595,7 @@ async function handleApi(req, res, urlObj) {
     const body = await readJsonBody(req, 16384);
     const session = await acp.createSession({
       cwd: body.cwd,
+      title: body.title || '',
       modeId: body.modeId,
       modelId: body.modelId,
       thoughtLevel: body.thoughtLevel,
@@ -564,7 +607,28 @@ async function handleApi(req, res, urlObj) {
   if ((m = p.match(/^\/api\/sessions\/([^/]+)$/)) && method === 'GET') {
     const sid = decodeURIComponent(m[1]);
     const cwdHint = urlObj.searchParams.get('cwd') || '';
-    const session = await acp.loadSession(sid, cwdHint);
+    const [session, deskSnap] = await Promise.all([
+      acp.loadSession(sid, cwdHint),
+      getDesktopMetaSnapshot().catch(() => ({ metaMap: new Map(), online: false, sqlIdx: { summaryById: new Map() } })),
+    ]);
+    const ann = loadAnnotationsCache()[sid] || {};
+    const deskMeta = deskSnap.metaMap.get(sid) || null;
+    const sqlRec = deskSnap.sqlIdx?.summaryById?.get(sid) || null;
+    const rawResolved = (ann.titleManual && ann.title)
+      || (deskSnap.online && deskMeta?.title)
+      || sqlRec?.title
+      || (!session.titleIsProvisional ? session.title : '')
+      || ann.title
+      || session.title;
+    if (rawResolved && rawResolved !== session.title && !/^新对话|^\(未命名会话\)/.test(rawResolved)) {
+      acp.syncAuthoritativeTitle(sid, rawResolved);
+      session.title = translatePrismTitle(rawResolved);
+      session.originalTitle = rawResolved !== session.title ? rawResolved : '';
+    }
+    session.pinned = deskSnap.online && deskMeta ? Boolean(deskMeta.pinned) : Boolean(ann.pinned);
+    session.starred = deskSnap.online && deskMeta ? Boolean(deskMeta.starred) : Boolean(ann.starred);
+    session.archived = deskSnap.online && deskMeta ? Boolean(deskMeta.archived) : Boolean(ann.archived);
+
     const swSnap = getBrainSwarmSnapshot(sid);
     if (swSnap) {
       desktopWatcher.watch(sid);
@@ -667,8 +731,12 @@ async function handleApi(req, res, urlObj) {
   if ((m = p.match(/^\/api\/sessions\/([^/]+)\/annotations$/)) && method === 'POST') {
     const sid = decodeURIComponent(m[1]);
     const body = await readJsonBody(req, 16384);
-    const saved = upsertAnnotation(sid, body.annotations || {});
-    return sendJson(res, 200, { ok: true, annotations: saved });
+    const annotations = body.annotations || {};
+    if (typeof annotations.title === 'string' && annotations.title.trim()) {
+      acp.setSessionTitle(sid, annotations.title.trim());
+    }
+    const resUpd = await updateDesktopConversation(sid, annotations, { manual: true });
+    return sendJson(res, 200, resUpd);
   }
 
   if ((m = p.match(/^\/api\/sessions\/([^/]+)\/config$/)) && method === 'POST') {
@@ -690,13 +758,20 @@ async function handleApi(req, res, urlObj) {
     const includeArchived = urlObj.searchParams.get('archived') === '1';
     const searchQuery = urlObj.searchParams.get('q') || '';
     const data = await listDesktopConversations(limit, { includeArchived, searchQuery });
-    // Sync live ACP session running state onto CLI-originated Swarms too
+    // Sync live ACP session running/attention state onto Desktop & CLI-originated Swarms
     for (const c of data.conversations || []) {
-      const mem = acp.sessions.get(c.id);
-      if (mem && (mem.status === 'running' || mem.status === 'awaiting_permission')) {
-        c.isActive = true;
-        c.runState = 'RUN_STATE_RUNNING';
-        if (c.swarmSummary) c.swarmSummary.isLive = true;
+      const mem = acp.sessions.get(c.id) || (c.linkedLanSessionId ? acp.sessions.get(c.linkedLanSessionId) : null);
+      if (mem) {
+        const ser = acp.serializeSession(mem);
+        if (ser.status === 'running' || ser.status === 'awaiting_permission') {
+          c.isActive = true;
+          c.runState = 'RUN_STATE_RUNNING';
+          c.attentionState = ser.status === 'awaiting_permission' ? 'awaiting_permission' : 'running';
+          if (c.swarmSummary) c.swarmSummary.isLive = true;
+        } else if (ser.hasPendingQuestion) {
+          c.hasPendingQuestion = true;
+          c.attentionState = 'awaiting_confirm';
+        }
       }
     }
     return sendJson(res, 200, data);
@@ -723,7 +798,12 @@ async function handleApi(req, res, urlObj) {
   if ((m = p.match(/^\/api\/desktop\/conversations\/([^/]+)\/annotations$/)) && method === 'POST') {
     const cid = decodeURIComponent(m[1]);
     const body = await readJsonBody(req, 16384);
-    const resUpd = await updateDesktopConversation(cid, body.annotations || {});
+    const annotations = body.annotations || {};
+    const resUpd = await updateDesktopConversation(cid, annotations, { manual: true });
+    if (typeof annotations.title === 'string' && annotations.title.trim()) {
+      const linkedId = getLinkedLanSession(cid);
+      if (linkedId) acp.setSessionTitle(linkedId, annotations.title.trim());
+    }
     return sendJson(res, 200, resUpd);
   }
 
@@ -763,6 +843,7 @@ async function handleApi(req, res, urlObj) {
       promptToSend = built.prompt;
       session = await acp.createSession({
         cwd: preferredCwd,
+        title: convInfo.title || '',
         modelId: body.modelId || undefined,
         thoughtLevel: body.thoughtLevel || undefined,
       });

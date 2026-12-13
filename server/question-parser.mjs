@@ -23,13 +23,30 @@ function stripRecommendedPrefix(raw = '') {
   return { recommended: false, label: s };
 }
 
-export function isQuestionToolName(name = '') {
+export function isQuestionToolName(name = '', args = null) {
   const n = String(name || '').trim().toLowerCase();
-  return n === 'ask_question' || n === 'grill_ask' || n.endsWith(':grill_ask') || n.endsWith('_grill_ask');
+  if (n === 'ask_question' || n === 'grill_ask' || n.endsWith(':grill_ask') || n.endsWith('_grill_ask')) {
+    return true;
+  }
+  if (n === 'call_mcp_tool' && args) {
+    const obj = typeof args === 'string' ? tryJsonParse(args) : args;
+    const tn = String(obj?.ToolName || obj?.toolName || '').trim().toLowerCase();
+    if (tn === 'grill_ask') return true;
+  }
+  return false;
 }
 
 export function parseAskQuestionPayload(args, rawInput = null) {
-  const sources = [args, rawInput].filter(Boolean);
+  const rawSources = [args, rawInput].filter(Boolean);
+  const sources = [];
+  for (const src of rawSources) {
+    let obj = typeof src === 'string' ? tryJsonParse(src) : src;
+    if (obj && typeof obj === 'object' && obj.Arguments) {
+      const inner = typeof obj.Arguments === 'string' ? tryJsonParse(obj.Arguments) : obj.Arguments;
+      if (inner && typeof inner === 'object') sources.push(inner);
+    }
+    sources.push(obj);
+  }
   let rawQuestions = null;
 
   for (const src of sources) {

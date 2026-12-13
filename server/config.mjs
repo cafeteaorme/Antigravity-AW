@@ -188,7 +188,7 @@ export function getAnnotation(convId) {
   return all[convId] || null;
 }
 
-export function upsertAnnotation(convId, patch) {
+export function upsertAnnotation(convId, patch, opts = {}) {
   if (!convId || !patch || typeof patch !== 'object') return null;
   const all = loadAnnotationsCache();
   const prev = all[convId] || {};
@@ -196,7 +196,10 @@ export function upsertAnnotation(convId, patch) {
   if (typeof patch.pinned === 'boolean') next.pinned = patch.pinned;
   if (typeof patch.starred === 'boolean') next.starred = patch.starred;
   if (typeof patch.archived === 'boolean') next.archived = patch.archived;
-  if (typeof patch.title === 'string' && patch.title.trim()) next.title = patch.title.trim();
+  if (typeof patch.title === 'string' && patch.title.trim()) {
+    next.title = patch.title.trim();
+    if (opts.manual !== false) next.titleManual = true;
+  }
   next.updatedAt = new Date().toISOString();
   all[convId] = next;
   writeJsonAtomic(ANNOTATIONS_CACHE_FILE, all, 0o600);
@@ -209,18 +212,28 @@ export function syncAnnotationsFromService(metaMap) {
   let changed = false;
   for (const [id, m] of metaMap.entries()) {
     const prev = all[id] || {};
+    const serviceTitle = String(m.title || '').trim();
+    const serviceTitleChanged = Boolean(serviceTitle && prev.serviceTitle && serviceTitle !== prev.serviceTitle);
     const next = {
       ...prev,
       pinned: Boolean(m.pinned),
       starred: Boolean(m.starred),
       archived: Boolean(m.archived),
-      ...(m.title ? { title: m.title } : {}),
     };
+    if (serviceTitle) {
+      next.serviceTitle = serviceTitle;
+      if (!prev.titleManual || serviceTitleChanged) {
+        next.title = serviceTitle;
+        if (serviceTitleChanged) next.titleManual = false;
+      }
+    }
     if (
       prev.pinned !== next.pinned
       || prev.starred !== next.starred
       || prev.archived !== next.archived
       || prev.title !== next.title
+      || prev.serviceTitle !== next.serviceTitle
+      || prev.titleManual !== next.titleManual
     ) {
       all[id] = next;
       changed = true;

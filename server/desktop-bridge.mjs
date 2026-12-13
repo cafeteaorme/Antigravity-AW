@@ -77,6 +77,146 @@ export function getBrainSwarmSnapshot(convId) {
 // Short-lived caches
 let convServiceCache = { map: new Map(), fetchedAt: 0, online: false };
 let sqliteCache = { data: null, fetchedAt: 0, mtimeMs: 0 };
+const tailInspectCache = new Map(); // path -> { mtimeMs, grillCount, data }
+
+function normalizeDesktopSteps(raw) {
+  if (!raw) return [];
+  let arr = raw;
+  if (typeof arr === 'string') {
+    try { arr = JSON.parse(arr); } catch { return []; }
+  }
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const title = String(item.title || item.content || item.label || '').trim();
+      if (!title) return null;
+      const rawSt = String(item.status || 'pending').toLowerCase();
+      const status = rawSt === 'completed' || rawSt === 'done'
+        ? 'done'
+        : (rawSt === 'in_progress' || rawSt === 'running' || rawSt === 'active')
+          ? 'in_progress'
+          : (rawSt === 'failed' || rawSt === 'error')
+            ? 'failed'
+            : rawSt === 'skipped'
+              ? 'skipped'
+              : 'pending';
+      return { title, status };
+    })
+    .filter(Boolean);
+}
+
+function cleanGenericToolOutput(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  // Strip verbose timestamp preamble lines if followed by real output
+  const stripped = s.replace(/^(?:(?:Created At|Completed At|Duration|Exit Code|Status)\s*:[^\n]*\n)+/i, '').trim();
+  return (stripped || s).slice(0, 8000);
+}
+
+function inspectTranscriptTail(transcriptPath, grillCardsMap = null) {
+  const empty = { lastStatus: 'DONE', model: '', hasPendingQuestion: false };
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return empty;
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(transcriptPath).mtimeMs;
+  } catch {
+    return empty;
+  }
+  const grillMap = grillCardsMap || loadGrillCardsMap();
+  const grillKeys = Object.keys(grillMap || {});
+  const grillSig = `${grillKeys.length}:${grillKeys.filter((k) => grillMap[k]?.status === 'answered').length}`;
+  const cached = tailInspectCache.get(transcriptPath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.grillSig === grillSig) {
+    return cached.data;
+  }
+
+  const lines = readLastLines(transcriptPath, 28672);
+  const steps = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    try {
+      steps.push(JSON.parse(line));
+    } catch {}
+  }
+
+  let lastStatus = 'DONE';
+  let model = '';
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const obj = steps[i];
+    if (lastStatus === 'DONE' && obj.status) lastStatus = obj.status;
+    if (!model && obj.model) model = obj.model;
+    if (model && lastStatus !== 'DONE') break;
+  }
+
+  // Determine whether the latest turn ends with an unanswered ask_question / grill_ask
+  let hasPendingQuestion = false;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const obj = steps[i];
+    if (obj.type === 'USER_INPUT') break;
+    if (obj.type === 'PLANNER_RESPONSE') {
+      const tcs = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+      const qCalls = tcs.filter((tc) => isQuestionToolName(tc?.name, tc?.args));
+      if (qCalls.length > 0) {
+        let answered = false;
+        for (let k = i + 1; k < steps.length; k++) {
+          const nxt = steps[k];
+          if (nxt.type === 'USER_INPUT' || nxt.type === 'PLANNER_RESPONSE') {
+            answered = true;
+            break;
+          }
+          if (nxt.type === 'GENERIC' && parseDesktopQuestionResult(nxt.content || '')) {
+            answered = true;
+            break;
+          }
+        }
+        if (!answered) {
+          // Check grill-cards.json for grill_ask submissions
+          const allAnswered = qCalls.every((tc) => {
+            if (tc.name === 'ask_question') return false;
+            const parsedQs = parseAskQuestionPayload(tc.args, null);
+            const q0 = parsedQs[0];
+            if (!q0) return false;
+            let matched = q0.cardId ? grillMap?.[q0.cardId] : null;
+            if (!matched && q0.question) {
+              matched = Object.values(grillMap || {}).find((c) => c && c.question === q0.question && c.status === 'answered') || null;
+            }
+            return Boolean(matched && matched.status === 'answered');
+          });
+          if (!allAnswered) hasPendingQuestion = true;
+        }
+      }
+      break;
+    }
+  }
+
+  const data = { lastStatus, model, hasPendingQuestion };
+  tailInspectCache.set(transcriptPath, { mtimeMs, grillSig, data });
+  if (tailInspectCache.size > 400) {
+    const firstKey = tailInspectCache.keys().next().value;
+    if (firstKey) tailInspectCache.delete(firstKey);
+  }
+  return data;
+}
+
+export function peekBrainTranscriptMeta(convId) {
+  const resolved = resolveBrainDir(convId);
+  if (!resolved) return { lastStatus: 'DONE', model: '', hasPendingQuestion: false };
+  const tp = path.join(resolved.dir, '.system_generated', 'logs', 'transcript.jsonl');
+  return inspectTranscriptTail(tp);
+}
+
+export async function getDesktopMetaSnapshot() {
+  const [metaCache, sqlIdx] = await Promise.all([
+    fetchConversationServiceMetaMap(false),
+    Promise.resolve(loadSqliteIndex(false)),
+  ]);
+  return {
+    metaMap: metaCache.map,
+    online: metaCache.online,
+    sqlIdx,
+  };
+}
 
 const MIN_VALID_TS_MS = Date.UTC(2005, 0, 1);
 
@@ -708,6 +848,7 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
 
   const now = Date.now();
   const conversations = [];
+  const grillCardsMap = loadGrillCardsMap();
 
   for (const d of dirs) {
     if (conversations.length >= limit && !searchQuery) break;
@@ -759,29 +900,26 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
       if (!title && swarmSummary.title) title = swarmSummary.title;
     }
 
-    if (d.hasTranscript && (!title || !model)) {
-      const head = readFirstLines(d.transcriptPath, 24576);
-      for (const line of head) {
-        if (!line.trim()) continue;
-        try {
-          const obj = JSON.parse(line);
-          if (!meta?.createTime && obj.created_at) createdAt = obj.created_at;
-          if (!title && obj.type === 'USER_INPUT' && obj.content) {
-            const req = extractUserRequest(obj.content);
-            if (req && !req.startsWith('[Message]')) title = req.replace(/\s+/g, ' ').slice(0, 72);
-          }
-          if (!model && obj.model) model = obj.model;
-          if (title && model) break;
-        } catch {}
-      }
-      if (!meta?.runState) {
-        const tail = readLastLines(d.transcriptPath, 12288);
-        for (let i = tail.length - 1; i >= 0; i--) {
+    let hasPendingQuestion = false;
+    if (d.hasTranscript) {
+      const tailMeta = inspectTranscriptTail(d.transcriptPath, grillCardsMap);
+      if (tailMeta.model) model = tailMeta.model;
+      if (tailMeta.lastStatus) lastStatus = tailMeta.lastStatus;
+      hasPendingQuestion = Boolean(tailMeta.hasPendingQuestion);
+
+      if (!title || !model) {
+        const head = readFirstLines(d.transcriptPath, 24576);
+        for (const line of head) {
+          if (!line.trim()) continue;
           try {
-            const obj = JSON.parse(tail[i]);
-            if (obj.status) lastStatus = obj.status;
-            if (obj.model && !model) model = obj.model;
-            break;
+            const obj = JSON.parse(line);
+            if (!meta?.createTime && obj.created_at) createdAt = obj.created_at;
+            if (!title && obj.type === 'USER_INPUT' && obj.content) {
+              const req = extractUserRequest(obj.content);
+              if (req && !req.startsWith('[Message]')) title = req.replace(/\s+/g, ' ').slice(0, 72);
+            }
+            if (!model && obj.model) model = obj.model;
+            if (title && model) break;
           } catch {}
         }
       }
@@ -792,7 +930,10 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
     const finalTitle = title || `桌面会话 ${d.id.slice(0, 8)}`;
 
     const cachedAnn = annCache[d.id] || {};
-    const rawCandidateTitle = (metaCache.online && meta?.title) || cachedAnn.title || finalTitle;
+    const rawCandidateTitle = (cachedAnn.titleManual && cachedAnn.title)
+      || (metaCache.online && meta?.title)
+      || cachedAnn.title
+      || finalTitle;
     const displayTitle = translatePrismTitle(rawCandidateTitle);
 
     // Apply full-text search filter when searchQuery is provided (match BOTH translated Chinese & original English!)
@@ -810,17 +951,24 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
       matchSnippet = ftsMatches?.get(d.id) || '';
     }
 
-    const isRunningFromService = metaCache.online && meta?.runState === 'RUN_STATE_RUNNING';
+    const hasServiceRunState = Boolean(metaCache.online && meta && meta.runState);
+    const isRunningFromService = hasServiceRunState && meta.runState === 'RUN_STATE_RUNNING';
     const isRecentWrite = (now - d.mtimeMs) < 3 * 60 * 1000;
-    const isVeryRecentWrite = (now - d.mtimeMs) < 25 * 1000;
-    const isActive = isRunningFromService
-      || Boolean(swarmSummary?.isLive)
-      || (isRecentWrite && (
-        sqlRec?.status === 'CASCADE_RUN_STATUS_RUNNING'
-        || isVeryRecentWrite
-        || lastStatus === 'RUNNING'
-        || lastStatus === 'PENDING'
-      ));
+    const isVeryRecentWrite = (now - d.mtimeMs) < 20 * 1000;
+    const isActive = hasServiceRunState
+      ? (isRunningFromService || Boolean(swarmSummary?.isLive))
+      : (Boolean(swarmSummary?.isLive)
+        || (isRecentWrite && (
+          sqlRec?.status === 'CASCADE_RUN_STATUS_RUNNING'
+          || isVeryRecentWrite
+          || lastStatus === 'RUNNING'
+          || lastStatus === 'PENDING'
+        )));
+    const attentionState = isActive
+      ? 'running'
+      : hasPendingQuestion
+        ? 'awaiting_confirm'
+        : 'idle';
 
     const pinned = metaCache.online && meta ? Boolean(meta.pinned) : Boolean(cachedAnn.pinned);
     const starred = metaCache.online && meta ? Boolean(meta.starred) : Boolean(cachedAnn.starred);
@@ -849,6 +997,8 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
       lastActivityAt: lastActivityIso,
       lastUserInputTime,
       isActive,
+      hasPendingQuestion,
+      attentionState,
       runState: isActive ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
       pinned,
       starred,
@@ -951,8 +1101,12 @@ export async function getDesktopConversation(convId) {
   let title = meta?.title || sqlRec?.title || swarm?.title || '';
   let model = '';
   let updatedAt = meta?.updateTime || sqlRec?.lastModifiedTime || new Date().toISOString();
-  let isActive = meta?.runState === 'RUN_STATE_RUNNING' || sqlRec?.status === 'CASCADE_RUN_STATUS_RUNNING';
+  const hasServiceRunState = Boolean(metaCache.online && meta && meta.runState);
+  let isActive = hasServiceRunState
+    ? meta.runState === 'RUN_STATE_RUNNING'
+    : (sqlRec?.status === 'CASCADE_RUN_STATUS_RUNNING');
   let totalTokens = { input: 0, output: 0, cacheRead: 0 };
+  let latestSteps = [];
 
   const discoveredSubagents = new Map(); // id -> { id, title, role, status, stepCount, model, updatedAt, kind }
 
@@ -1027,7 +1181,7 @@ export async function getDesktopConversation(convId) {
   if (fs.existsSync(transcriptPath)) {
     const st = fs.statSync(transcriptPath);
     if (st.mtimeMs > Date.parse(updatedAt || 0)) updatedAt = st.mtime.toISOString();
-    if ((Date.now() - st.mtimeMs) < 22 * 1000) isActive = true;
+    if (!hasServiceRunState && (Date.now() - st.mtimeMs) < 20 * 1000) isActive = true;
 
     let rawText = '';
     if (st.size <= 3 * 1024 * 1024) {
@@ -1053,7 +1207,7 @@ export async function getDesktopConversation(convId) {
         parsedSteps.push(obj);
         const trunc = Array.isArray(obj.truncated_fields) ? obj.truncated_fields : [];
         if (obj.type === 'PLANNER_RESPONSE') {
-          const hasAsk = Array.isArray(obj.tool_calls) && obj.tool_calls.some((tc) => isQuestionToolName(tc?.name));
+          const hasAsk = Array.isArray(obj.tool_calls) && obj.tool_calls.some((tc) => isQuestionToolName(tc?.name, tc?.args));
           if (trunc.includes('content') || trunc.includes('tool_calls')) {
             needsFull = true;
           }
@@ -1078,6 +1232,7 @@ export async function getDesktopConversation(convId) {
       }
     }
 
+    let pendingToolQueue = [];
     for (let i = 0; i < parsedSteps.length; i++) {
       const rawObj = parsedSteps[i];
       const fullObj = fullMap.get(rawObj.step_index);
@@ -1087,11 +1242,21 @@ export async function getDesktopConversation(convId) {
       const ts = Date.parse(obj.created_at || 0) || Date.now();
 
       if (obj.type === 'USER_INPUT' && obj.content) {
+        pendingToolQueue = [];
         const text = extractUserRequest(obj.content);
         if (!text) continue;
         if (!title && !text.startsWith('[Message]')) title = text.replace(/\s+/g, ' ').slice(0, 72);
         items.push({ id: `d_u_${obj.step_index}`, type: 'user', text, ts });
+      } else if (obj.type === 'GENERIC' && obj.content && pendingToolQueue.length > 0) {
+        if (!parseDesktopQuestionResult(obj.content)) {
+          const targetTool = pendingToolQueue.shift();
+          const cleanedOut = cleanGenericToolOutput(obj.content);
+          if (targetTool && cleanedOut) {
+            targetTool.output = cleanedOut;
+          }
+        }
       } else if (obj.type === 'PLANNER_RESPONSE') {
+        pendingToolQueue = [];
         if (obj.input_tokens) totalTokens.input = obj.input_tokens;
         if (obj.output_tokens) totalTokens.output += obj.output_tokens;
         if (obj.cache_read_tokens) totalTokens.cacheRead = obj.cache_read_tokens;
@@ -1105,11 +1270,18 @@ export async function getDesktopConversation(convId) {
         if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
           for (let j = 0; j < obj.tool_calls.length; j++) {
             const tc = obj.tool_calls[j];
-            if (isQuestionToolName(tc.name)) {
+            if (isQuestionToolName(tc.name, tc.args)) {
               const parsedQs = parseAskQuestionPayload(tc.args, null);
               if (parsedQs.length > 0) {
                 askQuestionCalls.push({ j, toolName: tc.name, questions: parsedQs });
                 continue;
+              }
+            }
+            if (tc.name === 'update_steps' && tc.args) {
+              const rawSteps = tc.args.steps ?? (typeof tc.args === 'string' ? (() => { try { return JSON.parse(tc.args)?.steps; } catch { return null; } })() : null);
+              const parsedStepsList = normalizeDesktopSteps(rawSteps);
+              if (parsedStepsList.length > 0) {
+                latestSteps = parsedStepsList;
               }
             }
             let subagentConvId = '';
@@ -1134,16 +1306,19 @@ export async function getDesktopConversation(convId) {
                 }
               }
             }
-            items.push({
+            const toolItem = {
               id: `d_tc_${obj.step_index}_${j}`,
               type: 'tool',
               name: tc.name || 'tool',
               title: translatePrismTool(buildToolSummaryTitle(tc)),
               status: 'completed',
               args: tc.args || null,
+              output: '',
               subagentConvId,
               ts,
-            });
+            };
+            items.push(toolItem);
+            pendingToolQueue.push(toolItem);
           }
         }
 
@@ -1219,8 +1394,27 @@ export async function getDesktopConversation(convId) {
   const archived = metaCache.online && meta
     ? Boolean(meta.archived)
     : (typeof cachedAnn.archived === 'boolean' ? cachedAnn.archived : Boolean(sqlRec?.archivedFromDb));
-  const rawResolvedTitle = (metaCache.online && meta?.title) || cachedAnn.title || title || `桌面会话 ${convId.slice(0, 8)}`;
+  const rawResolvedTitle = (cachedAnn.titleManual && cachedAnn.title)
+    || (metaCache.online && meta?.title)
+    || cachedAnn.title
+    || title
+    || `桌面会话 ${convId.slice(0, 8)}`;
   const resolvedTitle = translatePrismTitle(rawResolvedTitle);
+
+  let hasPendingQuestion = false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].type === 'user') break;
+    if (items[i].type === 'question') {
+      hasPendingQuestion = items[i].status === 'pending';
+      break;
+    }
+  }
+  const effectiveActive = Boolean(isActive || swarm?.isLive);
+  const attentionState = effectiveActive
+    ? 'running'
+    : hasPendingQuestion
+      ? 'awaiting_confirm'
+      : 'idle';
 
   return {
     id: convId,
@@ -1234,13 +1428,16 @@ export async function getDesktopConversation(convId) {
     createdAt: meta?.createTime || sqlRec?.lastUserInputTime || updatedAt,
     updatedAt,
     lastUserInputTime: sqlRec?.lastUserInputTime || updatedAt,
-    isActive,
+    isActive: effectiveActive,
+    hasPendingQuestion,
+    attentionState,
     pinned,
     starred,
     archived,
     parentConversationId: meta?.parentConversationId || sqlRec?.parentConversationId || '',
     linkedLanSessionId: getLinkedLanSession(convId),
     tokens: totalTokens,
+    steps: latestSteps,
     artifacts,
     subagents: [...discoveredSubagents.values()],
     swarm,
@@ -1396,9 +1593,9 @@ export async function dispatchToDesktop({ title = '', model = 'pro', prompt = ''
   }
 }
 
-export async function updateDesktopConversation(convId, annotations) {
+export async function updateDesktopConversation(convId, annotations, opts = {}) {
   // Always persist locally so pin/star/rename/archive work 100% reliably even when desktop bridge is offline
-  const localSaved = upsertAnnotation(convId, annotations);
+  const localSaved = upsertAnnotation(convId, annotations, opts);
   const bridge = readBridgeData();
   let syncedToDesktop = false;
   if (bridge && UUID_RE.test(String(convId || ''))) {

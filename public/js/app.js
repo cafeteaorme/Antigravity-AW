@@ -38,6 +38,70 @@ function parseCompositeModelId(raw = '') {
   return { modelId: s, thoughtLevel: '' };
 }
 
+const THOUGHT_LABELS = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra',
+};
+
+const KNOWN_MODEL_DISPLAY = {
+  'gemini-4-neon': 'Gemini 4 Neon',
+  'gemini-4-carbon': 'Gemini 4 Carbon',
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
+  'gemini-pro-orchestrator': 'Orchestrator (Carbon)',
+  'gemini-pro-orchestrator-argon': 'Orchestrator (Argon)',
+  'claude-opus-5-5': 'Claude Opus 5.5',
+  'claude-sonnet-5-5': 'Claude Sonnet 5.5',
+};
+
+function formatModelDisplay(raw = '', { compact = false } = {}) {
+  const str = String(raw || '').trim();
+  if (!str || str === '本地引擎' || str === '桌面会话') return '';
+  const { modelId, thoughtLevel } = parseCompositeModelId(str);
+  const modelOpt = (state?.knownConfigOptions || []).find((o) => o.id === 'model');
+  const fromCatalog = modelOpt?.options?.find((o) => o.value === modelId || o.value === str)?.name || '';
+  let baseName = fromCatalog || KNOWN_MODEL_DISPLAY[modelId] || KNOWN_MODEL_DISPLAY[str] || '';
+  if (!baseName) {
+    // Gracefully humanize raw model slugs like "gemini-3-5-pro" or "claude-3-7-sonnet"
+    baseName = (modelId || str)
+      .replace(/^models\//i, '')
+      .replace(/[-_]+/g, ' ')
+      .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
+  if (compact) {
+    baseName = baseName
+      .replace(/^Gemini\s+/i, 'G')
+      .replace(/^Claude\s+/i, 'C')
+      .replace(/^Orchestrator\s*\(([^)]+)\)/i, 'Orch·$1');
+  }
+  const thLabel = thoughtLevel ? (THOUGHT_LABELS[thoughtLevel] || thoughtLevel) : '';
+  return thLabel ? `${baseName} · ${thLabel}` : baseName;
+}
+
+const ATTENTION_META = {
+  awaiting_permission: { label: '待审批', dotCls: 'awaiting_permission', priority: 0 },
+  awaiting_confirm: { label: '待确认', dotCls: 'awaiting_confirm', priority: 1 },
+  running: { label: '运行中', dotCls: 'running', priority: 2 },
+  idle: { label: '就绪', dotCls: '', priority: 3 },
+};
+
+function getConvAttention(c) {
+  if (!c) return 'idle';
+  if (c.attentionState && ATTENTION_META[c.attentionState]) return c.attentionState;
+  if (c.status === 'awaiting_permission') return 'awaiting_permission';
+  if (c.isActive || c.status === 'running') return 'running';
+  if (c.hasPendingQuestion) return 'awaiting_confirm';
+  return 'idle';
+}
+
+function isCurrentConv(c) {
+  if (!c) return false;
+  if (c._kind === 'lan') return state.activeKind === 'lan' && state.activeSession?.id === c.id;
+  return state.activeKind === 'desktop' && state.activeDesktop?.id === c.id;
+}
+
 function resolveInitialPalette() {
   const saved = localStorage.getItem('agylan_palette');
   if (saved && PALETTES.some((p) => p.id === saved)) return saved;
@@ -118,7 +182,8 @@ const state = {
   chatSearchIdx: -1,
   messageQueue: [], // queued follow-up prompts while session is running
   drainingQueue: false,
-  contextBarOpen: false,
+  sessionMoreOpen: false,
+  stepsBannerOpen: false,
   composerExtrasOpen: false,
   modelPopoverOpen: false,
   pluginPopoverOpen: false,
@@ -264,13 +329,14 @@ function initViewportLock() {
 function hydrateStaticIcons() {
   $('closeSidebarBtn').innerHTML = ico('close');
   $('searchIconSlot').innerHTML = ico('search', 'ico-sm');
-  $('newSessionBtn').innerHTML = `${ico('plus', 'ico-sm')}<span>新建会话</span>`;
-  $('dispatchDesktopBtn').innerHTML = `${ico('send', 'ico-sm')}<span>派单</span>`;
+  $('newSessionBtn').innerHTML = `${ico('plus', 'ico-xs')}<span>新建</span>`;
+  $('dispatchDesktopBtn').innerHTML = ico('send', 'ico-sm');
   $('openSettingsBtn').innerHTML = `${ico('settings', 'ico-sm')}<span>设置与外观</span>`;
   $('refreshSidebarBtn').innerHTML = ico('refresh');
   $('openSidebarBtn').innerHTML = ico('menu', 'ico-lg');
+  $('backParentBtn').innerHTML = ico('arrowLeft', 'ico-sm');
+  $('sessionMoreBtn').innerHTML = ico('moreHorizontal', 'ico-sm');
   $('toggleRightBtn').innerHTML = ico('panelRight');
-  $('contextBarToggle').innerHTML = ico('chevronDown', 'ico-sm');
   $('scrollBottomBtn').insertAdjacentHTML('afterbegin', ico('arrowDown'));
   $('slashBtn').innerHTML = `${ico('slash', 'ico-xs')}<span>指令</span>`;
   $('pluginBtn').innerHTML = `${ico('box', 'ico-xs')}<span>工具箱</span>`;
@@ -541,7 +607,7 @@ function connectSse() {
 
   es.onopen = () => {
     badge.innerHTML = `<span class="dot running"></span><span class="conn-label">已直连</span>`;
-    badge.className = 'pill-badge live';
+    badge.className = 'pill-badge live hidden';
   };
 
   es.onerror = () => {
@@ -829,15 +895,20 @@ function handleSseEvent(ev) {
 
   if (ev.sessionId) {
     if (ev.type === 'session_state') {
-      updateLanListStatus(ev.sessionId, ev.status);
+      updateLanListStatus(ev.sessionId, ev.status, ev.attentionState, ev.hasPendingQuestion);
+    } else if (ev.type === 'session_meta' && ev.title) {
+      updateLanListTitle(ev.sessionId, ev.title);
     }
 
     const s = getLiveTargetSession(ev.sessionId);
     if (s) {
       if (ev.type === 'session_state') {
         s.status = ev.status;
+        if (ev.attentionState) s.attentionState = ev.attentionState;
+        if (typeof ev.hasPendingQuestion === 'boolean') s.hasPendingQuestion = ev.hasPendingQuestion;
         renderTopbar();
         renderComposerState();
+        renderActiveTasksPill();
       } else if (ev.type === 'user_message' && ev.item) {
         const optIdx = s.items.findIndex((x) => x._optimistic && x.type === 'user' && String(x.text || '').trim() === String(ev.item.text || '').trim());
         if (optIdx >= 0) {
@@ -845,7 +916,10 @@ function handleSseEvent(ev) {
         } else if (!s.items.some((x) => x.id === ev.item.id)) {
           s.items.push(ev.item);
         }
-        if (ev.title && state.activeKind === 'lan') s.title = ev.title;
+        if (ev.title && state.activeKind === 'lan') {
+          s.title = ev.title;
+          updateLanListTitle(ev.sessionId, ev.title);
+        }
         const nowIso = new Date(ev.item.ts || Date.now()).toISOString();
         s.updatedAt = nowIso;
         bumpConversationActivityLocal(ev.sessionId, nowIso);
@@ -885,11 +959,20 @@ function handleSseEvent(ev) {
         const idx = s.items.findIndex((x) => x.type === 'question' && (x.id === ev.item.id || (x.toolCallId && x.toolCallId === ev.item.toolCallId)));
         if (idx >= 0) s.items[idx] = ev.item;
         else s.items.push(ev.item);
+        if (ev.attentionState) {
+          s.attentionState = ev.attentionState;
+          s.hasPendingQuestion = ev.item.status === 'pending';
+          updateLanListStatus(ev.sessionId, s.status, ev.attentionState, s.hasPendingQuestion);
+        }
         renderChat(true);
+        renderTopbar();
+        renderActiveTasksPill();
       } else if (ev.type === 'plan' && ev.item) {
         const idx = s.items.findIndex((x) => x.type === 'plan' && x.id === ev.item.id);
         if (idx >= 0) s.items[idx] = ev.item;
         else s.items.push(ev.item);
+        if (Array.isArray(ev.steps)) s.steps = ev.steps;
+        renderContextBar();
         renderChat(true);
       } else if (ev.type === 'system_message' && ev.item) {
         s.items.push(ev.item);
@@ -898,16 +981,24 @@ function handleSseEvent(ev) {
         s.usage = ev.usage;
         renderComposerMeta();
       } else if (ev.type === 'session_meta') {
-        if (ev.title && state.activeKind === 'lan') s.title = ev.title;
+        if (ev.title && state.activeKind === 'lan') {
+          s.title = ev.title;
+          updateLanListTitle(ev.sessionId, ev.title);
+        }
         if (ev.modeId) s.modeId = ev.modeId;
+        if (ev.modelId) s.modelId = ev.modelId;
         if (typeof ev.autoApprove === 'boolean') s.autoApprove = ev.autoApprove;
         if (ev.configOptions) s.configOptions = ev.configOptions;
         if (ev.commands) s.commands = ev.commands;
+        if (Array.isArray(ev.steps)) s.steps = ev.steps;
         renderTopbar();
+        renderContextBar();
         renderComposerMeta();
         renderSidebar();
       } else if (ev.type === 'turn_done') {
         s.status = 'idle';
+        if (ev.attentionState) s.attentionState = ev.attentionState;
+        if (typeof ev.hasPendingQuestion === 'boolean') s.hasPendingQuestion = ev.hasPendingQuestion;
         for (const it of s.items) {
           if (it._streaming) delete it._streaming;
         }
@@ -922,6 +1013,7 @@ function handleSseEvent(ev) {
         s.updatedAt = doneIso;
         bumpConversationActivityLocal(ev.sessionId, doneIso);
         renderTopbar();
+        renderActiveTasksPill();
         renderComposerState();
         renderChat(true);
         scheduleSidebarRefresh(500);
@@ -931,7 +1023,8 @@ function handleSseEvent(ev) {
       }
     } else if (ev.type === 'turn_done') {
       playChime('done');
-      showToast('后台会话已完成');
+      showToast(ev.hasPendingQuestion ? '后台会话等待确认' : '后台会话已完成');
+      if (ev.attentionState) updateLanListStatus(ev.sessionId, 'idle', ev.attentionState, ev.hasPendingQuestion);
       bumpConversationActivityLocal(ev.sessionId);
       scheduleSidebarRefresh(500);
     }
@@ -984,12 +1077,32 @@ function patchToolItemDom(item) {
   return true;
 }
 
-function updateLanListStatus(sessionId, status) {
+function updateLanListStatus(sessionId, status, attentionState = '', hasPendingQuestion = null) {
   const hit = state.lanSessions.find((s) => s.sessionId === sessionId);
   if (hit) {
-    hit.status = status;
+    if (status) hit.status = status;
+    if (typeof hasPendingQuestion === 'boolean') hit.hasPendingQuestion = hasPendingQuestion;
+    if (attentionState) {
+      hit.attentionState = attentionState;
+    } else if (status === 'awaiting_permission') {
+      hit.attentionState = 'awaiting_permission';
+    } else if (status === 'running') {
+      hit.attentionState = 'running';
+    } else {
+      hit.attentionState = hit.hasPendingQuestion ? 'awaiting_confirm' : 'idle';
+    }
     renderSidebar();
     renderActiveTasksPill();
+  }
+}
+
+function updateLanListTitle(sessionId, title) {
+  const clean = String(title || '').trim();
+  if (!clean) return;
+  const hit = state.lanSessions.find((s) => s.sessionId === sessionId);
+  if (hit && hit.title !== clean) {
+    hit.title = clean;
+    renderSidebar();
   }
 }
 
@@ -1031,6 +1144,19 @@ async function loadLanSessions() {
   try {
     const data = await api('/api/sessions');
     state.lanSessions = data.sessions || [];
+    if (state.activeKind === 'lan' && state.activeSession) {
+      const hit = state.lanSessions.find((x) => x.sessionId === state.activeSession.id);
+      if (hit) {
+        if (hit.title && hit.title !== state.activeSession.title && !/^新对话|^\(未命名会话\)/.test(hit.title)) {
+          state.activeSession.title = hit.title;
+          state.activeSession.originalTitle = hit.originalTitle || '';
+          renderTopbar();
+        }
+        state.activeSession.pinned = Boolean(hit.pinned);
+        state.activeSession.starred = Boolean(hit.starred);
+        state.activeSession.archived = Boolean(hit.archived);
+      }
+    }
     if (Array.isArray(data.pendingPermissions)) {
       state.pendingPermissions = data.pendingPermissions;
       renderPermissions();
@@ -1131,6 +1257,8 @@ async function openLanSession(sessionId, cwd = '') {
     state.activeDesktop = null;
     state.linkedSession = null;
     state.desktopNavStack = [];
+    state.sessionMoreOpen = false;
+    state.stepsBannerOpen = false;
     state.lanViewMode = sess.swarm ? 'swarm' : 'chat';
     state.swarmSubTab = 'board';
     state.chatVisibleLimit = 40;
@@ -1172,6 +1300,8 @@ async function createLanSession(cwd, opts = {}) {
     state.activeDesktop = null;
     state.linkedSession = null;
     state.desktopNavStack = [];
+    state.sessionMoreOpen = false;
+    state.stepsBannerOpen = false;
     state.lanViewMode = 'chat';
     state.chatVisibleLimit = 40;
     state.fsPath = data.session.cwd;
@@ -1206,6 +1336,8 @@ async function openDesktopConversation(convId, { silent = false, resetStack = tr
     state.activeDesktop = data.conversation;
     state.linkedSession = data.linkedSession || null;
     state.activeSession = null;
+    state.sessionMoreOpen = false;
+    state.stepsBannerOpen = false;
     state.desktopViewMode = data.conversation.swarm ? 'swarm' : 'chat';
     state.swarmSubTab = 'board';
     state.chatVisibleLimit = 40;
@@ -1329,19 +1461,33 @@ function buildUnifiedConversations() {
     const sameIdLan = lanStatusMap.get(c.id);
     const linked = c.linkedLanSessionId ? lanStatusMap.get(c.linkedLanSessionId) : null;
     const lanHit = sameIdLan || linked;
+    const linkedPerm = Boolean(lanHit && lanHit.status === 'awaiting_permission');
     const linkedBusy = Boolean(lanHit && (lanHit.status === 'running' || lanHit.status === 'awaiting_permission'));
     const isActive = Boolean(c.isActive || linkedBusy);
+    const hasPendingQuestion = Boolean(lanHit ? (lanHit.hasPendingQuestion || (!linkedBusy && c.hasPendingQuestion)) : c.hasPendingQuestion);
+    const attentionState = linkedPerm
+      ? 'awaiting_permission'
+      : isActive
+        ? 'running'
+        : hasPendingQuestion
+          ? 'awaiting_confirm'
+          : (c.attentionState || 'idle');
     const isSwarmLive = Boolean(c.hasSwarm && (isActive || c.swarmSummary?.isLive));
     const latestActivity = newerIso(
       c.lastActivityAt || c.updatedAt,
       lanHit ? (lanHit.lastActivityAt || lanHit.updatedAt) : '',
     );
+    const resolvedModel = (lanHit?.modelId || c.model || '');
     unified.push({
       ...c,
       _kind: 'desktop',
+      model: resolvedModel,
       updatedAt: latestActivity || c.updatedAt,
       lastActivityAt: latestActivity || c.updatedAt,
       isActive,
+      hasPendingQuestion,
+      attentionState,
+      status: linkedPerm ? 'awaiting_permission' : isActive ? 'running' : 'idle',
       isSwarmLive,
       linkedBusy,
     });
@@ -1362,6 +1508,14 @@ function buildUnifiedConversations() {
       if (!hay.includes(q)) continue;
     }
     const isActive = s.status === 'running' || s.status === 'awaiting_permission';
+    const hasPendingQuestion = Boolean(s.hasPendingQuestion);
+    const attentionState = s.status === 'awaiting_permission'
+      ? 'awaiting_permission'
+      : s.status === 'running'
+        ? 'running'
+        : (s.attentionState === 'awaiting_confirm' || hasPendingQuestion)
+          ? 'awaiting_confirm'
+          : 'idle';
     const hasSwarm = Boolean(s.hasSwarm);
     const isSwarmLive = Boolean(hasSwarm && (isActive || s.swarmSummary?.isLive));
     unified.push({
@@ -1384,8 +1538,10 @@ function buildUnifiedConversations() {
       swarmSummary: s.swarmSummary || null,
       isSwarmLive,
       isActive,
+      hasPendingQuestion,
+      attentionState,
       status: s.status || 'idle',
-      model: '本地引擎',
+      model: s.modelId || '',
     });
   }
 
@@ -1394,14 +1550,41 @@ function buildUnifiedConversations() {
 
 function renderActiveTasksPill() {
   const pill = $('activeTasksPill');
-  const all = buildUnifiedConversations();
-  const total = all.filter((c) => c.isActive && !c.archived).length;
+  const all = buildUnifiedConversations().filter((c) => !c.archived);
+  const permCount = all.filter((c) => getConvAttention(c) === 'awaiting_permission').length;
+  const confirmCount = all.filter((c) => getConvAttention(c) === 'awaiting_confirm').length;
+  const runCount = all.filter((c) => getConvAttention(c) === 'running').length;
+  const total = permCount + confirmCount + runCount;
+
+  const chip = $('filterRunningChip');
+  if (chip) {
+    chip.textContent = total > 0 ? `进行中 ${total}` : '进行中';
+  }
+
   if (total === 0) {
     pill.classList.add('hidden');
     return;
   }
   pill.classList.remove('hidden');
-  pill.innerHTML = `<span class="dot running"></span><span>${total} 运行中</span>`;
+  pill.classList.remove('live', 'warn', 'confirm');
+
+  const parts = [];
+  if (permCount > 0) parts.push(`${permCount} 待审批`);
+  if (confirmCount > 0) parts.push(`${confirmCount} 待确认`);
+  if (runCount > 0) parts.push(`${runCount} 运行中`);
+
+  let dotCls = 'running';
+  if (permCount > 0) {
+    pill.classList.add('warn');
+    dotCls = 'awaiting_permission';
+  } else if (confirmCount > 0) {
+    pill.classList.add('confirm');
+    dotCls = 'awaiting_confirm';
+  } else {
+    pill.classList.add('live');
+    dotCls = 'running';
+  }
+  pill.innerHTML = `<span class="dot ${dotCls}"></span><span>${parts.join(' · ')}</span>`;
 }
 
 function sortDesktopList(list) {
@@ -1419,28 +1602,35 @@ function sortDesktopList(list) {
 
 function renderDesktopCard(c) {
   const isLan = c._kind === 'lan';
-  const active = isLan
-    ? (state.activeKind === 'lan' && state.activeSession?.id === c.id)
-    : (state.activeKind === 'desktop' && state.activeDesktop?.id === c.id);
-  const dotCls = c.status === 'awaiting_permission'
-    ? 'awaiting_permission'
-    : c.isActive ? 'running' : c.hasSwarm ? 'swarm' : '';
+  const active = isCurrentConv(c);
+  const att = getConvAttention(c);
+  const dotCls = att !== 'idle'
+    ? ATTENTION_META[att].dotCls
+    : c.hasSwarm ? 'swarm' : '';
   const swarmPill = c.hasSwarm
     ? `<span class="swarm-tag">${ico('users', 'ico-xs')}<span>${c.swarmSummary?.totalWorkers || ''}</span></span>`
     : '';
+  const currentTag = active
+    ? `<span class="session-current-tag">当前</span>`
+    : '';
   const pinIcon = c.pinned ? ico('pin', 'ico-xs') : '';
   const starIcon = c.starred ? `<span class="star-active" style="display:inline-flex;">${ico('starFilled', 'ico-xs')}</span>` : '';
-  const subLabel = state.groupMode === 'all' && c.projectName
-    ? `${ico('folder', 'ico-xs')}<span>${escapeHtml(c.projectName)}</span>`
-    : isLan
-      ? `${ico('terminal', 'ico-xs')}<span>本地新建</span>`
-      : c.linkedLanSessionId
-        ? `${ico('sparkles', 'ico-xs')}<span>已原地续聊</span>`
-        : c.artifactsCount
-          ? `${ico('box', 'ico-xs')}<span>${c.artifactsCount} 产物</span>`
-          : c.stepCount
-            ? `<span>${c.stepCount} 步</span>`
-            : `<span>${escapeHtml(c.model || '桌面会话')}</span>`;
+
+  const modelNice = formatModelDisplay(c.model, { compact: true });
+  let subLabel = '';
+  if (att !== 'idle') {
+    subLabel = `<span class="session-state-tag ${att}">${ATTENTION_META[att].label}</span>`;
+    if (state.groupMode === 'all' && c.projectName) {
+      subLabel += `<span class="session-meta-sep">·</span><span>${escapeHtml(c.projectName)}</span>`;
+    }
+  } else if (state.groupMode === 'all' && c.projectName) {
+    subLabel = `<span>${escapeHtml(c.projectName)}</span>`;
+  } else if (modelNice) {
+    subLabel = `<span>${escapeHtml(modelNice)}</span>`;
+  } else if (c.artifactsCount) {
+    subLabel = `<span>${c.artifactsCount} 产物</span>`;
+  }
+
   const timeVal = c.lastActivityAt || c.updatedAt;
   const snippetHtml = state.searchQuery.trim() && c.matchSnippet
     ? `<div class="session-snippet">${escapeHtml(c.matchSnippet)}</div>`
@@ -1453,11 +1643,12 @@ function renderDesktopCard(c) {
     : c.title;
   return `
     <div class="session-item-row">
-      <button class="session-item ${active ? 'active' : ''}" ${openAttr}>
+      <button class="session-item ${active ? 'active' : ''}" ${openAttr} ${active ? 'aria-current="page"' : ''}>
         <div class="session-item-top">
           <span class="dot ${dotCls}"></span>
           ${pinIcon}${starIcon}
           <span class="session-item-title" title="${escapeHtml(titleHover)}">${escapeHtml(c.title)}</span>
+          ${currentTag}
           ${swarmPill}
         </div>
         ${snippetHtml}
@@ -1514,7 +1705,7 @@ function renderSidebar() {
     if (c.archived) return false;
     if (state.filterMode === 'starred' && !c.starred) return false;
     if (state.filterMode === 'swarm' && !c.hasSwarm) return false;
-    if (state.filterMode === 'running' && !c.isActive) return false;
+    if (state.filterMode === 'running' && getConvAttention(c) === 'idle') return false;
     return true;
   });
 
@@ -1621,17 +1812,19 @@ function renderSidebar() {
     });
 
     for (const g of projGroups) {
+      const hasActiveItem = g.items.some((it) => isCurrentConv(it));
       const isOpen = !state.collapsedProjects.has(g.id) || Boolean(q);
       const addBtn = g.workspacePath
         ? `<button type="button" class="proj-group-add" data-proj-new="${escapeHtml(g.workspacePath)}" title="在 ${escapeHtml(g.name)} 新建会话">${ico('plus', 'ico-xs')}</button>`
         : '';
       html += `
-        <div class="proj-group ${isOpen ? 'open' : ''}">
+        <div class="proj-group ${isOpen ? 'open' : ''} ${hasActiveItem ? 'has-active' : ''}">
           <div class="proj-group-head">
             <button type="button" class="proj-group-toggle" data-toggle-proj="${escapeHtml(g.id)}">
               ${ico('chevronRight', 'ico-xs proj-group-chevron')}
               ${ico('folder', 'ico-xs')}
               <span class="proj-group-name" title="${escapeHtml(g.workspacePath || g.name)}">${escapeHtml(g.name)}</span>
+              ${hasActiveItem && !isOpen ? '<span class="proj-active-dot" title="包含当前会话"></span>' : ''}
               <span class="proj-group-count">${g.items.length}</span>
             </button>
             ${addBtn}
@@ -1663,6 +1856,67 @@ function renderSidebar() {
   syncSlidingTabs($('sidebar'));
 }
 
+function hideSessionMoreMenu() {
+  if (!state.sessionMoreOpen) return;
+  state.sessionMoreOpen = false;
+  const menu = $('sessionMoreMenu');
+  const btn = $('sessionMoreBtn');
+  if (menu) menu.classList.add('hidden');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+  syncPopoverFocusBlur();
+}
+
+function getActiveStepsList() {
+  if (state.activeKind === 'lan') return state.activeSession?.steps || [];
+  if (state.activeKind === 'desktop') {
+    if (Array.isArray(state.linkedSession?.steps) && state.linkedSession.steps.length) {
+      return state.linkedSession.steps;
+    }
+    return state.activeDesktop?.steps || [];
+  }
+  return [];
+}
+
+function renderStepsBanner() {
+  const wrap = $('stepsBannerWrap');
+  if (!wrap) return;
+  const steps = getActiveStepsList();
+  if (!steps.length || (state.activeKind === 'desktop' && state.desktopViewMode === 'swarm') || (state.activeKind === 'lan' && state.lanViewMode === 'swarm')) {
+    wrap.classList.add('hidden');
+    wrap.innerHTML = '';
+    return;
+  }
+  const doneCount = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+  const activeStep = steps.find((s) => s.status === 'in_progress') || steps.find((s) => s.status === 'pending') || steps[steps.length - 1];
+  const allDone = doneCount >= steps.length;
+  const isOpen = Boolean(state.stepsBannerOpen);
+
+  const listHtml = isOpen
+    ? `<div class="steps-banner-list">${steps.map((s) => {
+        const stCls = s.status === 'done' ? 'done' : s.status === 'in_progress' ? 'in_progress' : s.status === 'failed' ? 'failed' : 'pending';
+        const stIco = s.status === 'done'
+          ? ico('check', 'ico-xs')
+          : s.status === 'in_progress'
+            ? '<span class="dot running"></span>'
+            : s.status === 'failed'
+              ? ico('alertTriangle', 'ico-xs')
+              : '<span class="step-dot-idle"></span>';
+        return `<div class="steps-banner-row ${stCls}"><span class="steps-row-mark">${stIco}</span><span class="steps-row-title">${escapeHtml(s.title)}</span></div>`;
+      }).join('')}</div>`
+    : '';
+
+  wrap.classList.remove('hidden');
+  wrap.innerHTML = `
+    <button type="button" class="steps-banner-head" id="stepsBannerToggle" aria-expanded="${isOpen ? 'true' : 'false'}">
+      <span class="steps-banner-ico">${allDone ? ico('checkCircle', 'ico-xs') : '<span class="dot running"></span>'}</span>
+      <span class="steps-banner-count">${doneCount}/${steps.length}</span>
+      <span class="steps-banner-current">${escapeHtml(allDone ? '全部步骤已完成' : (activeStep?.title || '执行中'))}</span>
+      <span class="steps-banner-chevron ${isOpen ? 'open' : ''}">${ico('chevronDown', 'ico-xs')}</span>
+    </button>
+    ${listHtml}
+  `;
+}
+
 function renderTopbar() {
   const titleEl = $('stageTitle');
   const subEl = $('stageSub');
@@ -1670,125 +1924,125 @@ function renderTopbar() {
     const s = state.activeSession;
     titleEl.textContent = s.title || '新对话';
     titleEl.title = s.originalTitle ? `${s.title}（原：${s.originalTitle}）` : (s.title || '');
-    const stText = s.status === 'running' ? '执行中' : s.status === 'awaiting_permission' ? '等待审批' : '就绪';
-    subEl.innerHTML = `<span class="dot ${s.status === 'running' ? 'running' : s.status === 'awaiting_permission' ? 'awaiting_permission' : ''}"></span><span>${stText}</span><span>·</span>${ico('folder', 'ico-xs')}<span title="${escapeHtml(s.cwd)}">${escapeHtml(s.cwd)}</span>`;
+    const att = getConvAttention(s);
+    const meta = ATTENTION_META[att];
+    const folder = s.cwd ? s.cwd.split('/').filter(Boolean).pop() || '/' : '';
+    const modelNice = formatModelDisplay(s.modelId || getEffectiveModelState().modelVal);
+    const parts = [
+      `<span class="topbar-sub-state"><span class="dot ${meta.dotCls}"></span><span>${meta.label}</span></span>`,
+    ];
+    if (folder) parts.push(`<span class="topbar-sub-sep">·</span><span title="${escapeHtml(s.cwd || '')}">${escapeHtml(folder)}</span>`);
+    if (modelNice) parts.push(`<span class="topbar-sub-sep">·</span><span>${escapeHtml(modelNice)}</span>`);
+    subEl.innerHTML = parts.join('');
   } else if (state.activeKind === 'desktop' && state.activeDesktop) {
     const d = state.activeDesktop;
     const ls = state.linkedSession;
-    const lsBusy = ls && (ls.status === 'running' || ls.status === 'awaiting_permission');
+    const lsAtt = ls ? getConvAttention(ls) : 'idle';
+    const dAtt = getConvAttention(d);
+    const att = lsAtt !== 'idle' ? lsAtt : dAtt;
+    const meta = ATTENTION_META[att];
     titleEl.textContent = d.title;
     titleEl.title = d.originalTitle ? `${d.title}（原：${d.originalTitle}）` : (d.title || '');
-    const badge = d.swarm
-      ? `<span class="pill-badge swarm" style="min-height:22px;padding:1px 8px;">Swarm · ${d.swarm.totalWorkers} 成员</span>`
-      : ls
-        ? `<span class="pill-badge desktop" style="min-height:22px;padding:1px 8px;">原地续聊</span>`
-        : `<span class="pill-badge desktop" style="min-height:22px;padding:1px 8px;">桌面镜像</span>`;
-    const liveStr = lsBusy
-      ? `<span class="dot running"></span><span>${ls.status === 'awaiting_permission' ? '等待审批' : '原地执行中'}</span>`
-      : d.isActive
-        ? `<span class="dot running"></span><span>实时同步中</span>`
-        : `<span>更新于 ${relTime(d.updatedAt)}</span>`;
-    const modelStr = d.model ? `<span>·</span><span>${escapeHtml(d.model)}</span>` : '';
-    subEl.innerHTML = `${badge}${liveStr}${modelStr}`;
+
+    const stateStr = att !== 'idle'
+      ? `<span class="topbar-sub-state"><span class="dot ${meta.dotCls}"></span><span>${meta.label}</span></span>`
+      : `<span>${relTime(d.updatedAt)}</span>`;
+    const modelRaw = ls?.modelId || d.model || '';
+    const modelNice = formatModelDisplay(modelRaw);
+    const parts = [stateStr];
+    if (d.projectName) parts.push(`<span class="topbar-sub-sep">·</span><span title="${escapeHtml(d.workspacePath || d.projectName)}">${escapeHtml(d.projectName)}</span>`);
+    if (modelNice) parts.push(`<span class="topbar-sub-sep">·</span><span>${escapeHtml(modelNice)}</span>`);
+    subEl.innerHTML = parts.join('');
   } else {
-    titleEl.textContent = 'Antigravity LAN';
-    subEl.textContent = '内网直连本机 Mac 工作台';
+    titleEl.textContent = 'Antigravity';
+    subEl.textContent = '本机 Mac 工作台';
   }
 }
 
 function renderContextBar() {
-  const wrap = $('contextBarWrap');
-  const bar = $('contextBar');
-  const toggleBtn = $('contextBarToggle');
+  const backBtn = $('backParentBtn');
+  const swarmBox = $('swarmViewToggle');
+  const moreWrap = $('sessionMoreWrap');
+  const moreBtn = $('sessionMoreBtn');
+  const moreMenu = $('sessionMoreMenu');
 
-  if (!state.activeKind || (!state.activeDesktop && !state.activeSession)) {
-    wrap.classList.add('hidden');
-    bar.innerHTML = '';
+  const isLan = state.activeKind === 'lan' && Boolean(state.activeSession);
+  const isDesk = state.activeKind === 'desktop' && Boolean(state.activeDesktop);
+  const targetObj = isLan ? state.activeSession : isDesk ? state.activeDesktop : null;
+
+  if (!targetObj) {
+    backBtn?.classList.add('hidden');
+    swarmBox?.classList.add('hidden');
+    moreWrap?.classList.add('hidden');
+    hideSessionMoreMenu();
+    renderStepsBanner();
     return;
   }
 
-  wrap.classList.remove('hidden');
-  bar.classList.toggle('collapsed', !state.contextBarOpen);
-  toggleBtn.classList.toggle('open', state.contextBarOpen);
-  toggleBtn.setAttribute('aria-expanded', state.contextBarOpen ? 'true' : 'false');
-
-  const btwList = getCurrentBtwEntries();
-  const btwCount = btwList.length;
-  const btwRunning = btwList.some((e) => e.status === 'running');
-  const ctxBtwBtnHtml = `<button class="btn btn-ghost btn-xs ${btwRunning ? 'is-btw-live' : btwCount ? 'is-btw-has' : ''}" id="ctxBtwBtn" title="打开本会话旁路提问与历史详情">${btwRunning ? '<span class="dot running"></span>' : ico('sparkles', 'ico-xs')}<span>旁路提问${btwCount ? ` (${btwCount})` : ''}</span></button>`;
-  const ctxToolsExtraHtml = `
-    <button class="btn btn-ghost btn-xs" id="ctxSearchBtn" title="在当前对话内搜索关键词 (Cmd+Shift+F)">${ico('search', 'ico-xs')}<span>搜对话</span></button>
-    <button class="btn btn-ghost btn-xs" id="ctxExportBtn" title="导出当前完整对话为 Markdown 文件">${ico('download', 'ico-xs')}<span>导出 MD</span></button>
-    <button class="btn btn-ghost btn-xs" id="ctxCollapseAllBtn" title="一键折叠全部思考与工具步骤">${ico('chevronsDownUp', 'ico-xs')}<span>全部折叠</span></button>
-  `;
-
-  if (state.activeKind === 'lan' && state.activeSession) {
-    const s = state.activeSession;
-    const folder = s.cwd ? s.cwd.split('/').filter(Boolean).pop() || '/' : '/';
-    const lanSwarmSwitch = s.swarm
-      ? `<div class="seg-tabs" data-sliding-tabs="1" style="width:auto;min-width:190px;">
-          <button class="seg-tab ${state.lanViewMode === 'swarm' ? 'active' : ''}" data-lview="swarm" style="min-height:28px;padding:0 10px;font-size:12px;">${ico('users', 'ico-xs')}<span>Swarm 总览</span></button>
-          <button class="seg-tab ${state.lanViewMode === 'chat' ? 'active' : ''}" data-lview="chat" style="min-height:28px;padding:0 10px;font-size:12px;">${ico('chat', 'ico-xs')}<span>主控对话</span></button>
-        </div>`
-      : '';
-    bar.innerHTML = `
-      <div class="context-bar-left">
-        ${lanSwarmSwitch}
-        <span class="pill-badge" style="min-height:24px;padding:1px 8px;" title="${escapeHtml(s.cwd || '')}">${ico('folder', 'ico-xs')}<span>${escapeHtml(folder)}</span></span>
-        <span>${s.items?.length || 0} 条消息</span>
-      </div>
-      <div class="context-bar-right">
-        ${ctxBtwBtnHtml}
-        ${ctxToolsExtraHtml}
-        <button class="btn btn-ghost btn-xs ${s.starred ? 'star-active' : ''}" id="ctxStarBtn" title="星标/取消星标">${ico(s.starred ? 'starFilled' : 'star', 'ico-xs')}<span>${s.starred ? '已星标' : '星标'}</span></button>
-        <button class="btn btn-ghost btn-xs" id="ctxPinBtn" title="置顶/取消置顶">${ico('pin', 'ico-xs')}<span>${s.pinned ? '已置顶' : '置顶'}</span></button>
-        <button class="btn btn-ghost btn-xs" id="ctxRenameBtn" title="重命名">${ico('edit', 'ico-xs')}<span>重命名</span></button>
-        <button class="btn btn-ghost btn-xs" id="ctxArchiveBtn" title="${s.archived ? '取消归档' : '归档'}">${ico('archive', 'ico-xs')}<span>${s.archived ? '取消归档' : '归档'}</span></button>
-      </div>
-    `;
-    syncSlidingTabs(bar);
-    return;
+  // 1. Subagent parent back button (only when navigated into a child)
+  if (backBtn) {
+    const parentEntry = state.desktopNavStack[state.desktopNavStack.length - 1];
+    if (isDesk && parentEntry) {
+      backBtn.classList.remove('hidden');
+      backBtn.title = `返回 ${parentEntry.title}`;
+    } else {
+      backBtn.classList.add('hidden');
+    }
   }
 
-  const d = state.activeDesktop;
-  const parentEntry = state.desktopNavStack[state.desktopNavStack.length - 1];
-  const backBtn = parentEntry
-    ? `<button class="btn btn-ghost btn-xs" id="ctxBackParent">${ico('arrowLeft', 'ico-xs')}<span>返回 ${escapeHtml(parentEntry.title.slice(0, 14))}</span></button>`
-    : '';
+  // 2. Compact Swarm / Chat view toggle in topbar (only when session has Swarm)
+  if (swarmBox) {
+    if (targetObj.swarm) {
+      const mode = isLan ? state.lanViewMode : state.desktopViewMode;
+      const attr = isLan ? 'data-lview' : 'data-dview';
+      swarmBox.classList.remove('hidden');
+      swarmBox.innerHTML = `
+        <div class="seg-tabs topbar-seg" data-sliding-tabs="1">
+          <button type="button" class="seg-tab ${mode === 'swarm' ? 'active' : ''}" ${attr}="swarm">${ico('users', 'ico-xs')}<span>Swarm</span></button>
+          <button type="button" class="seg-tab ${mode === 'chat' ? 'active' : ''}" ${attr}="chat">${ico('chat', 'ico-xs')}<span>对话</span></button>
+        </div>
+      `;
+      syncSlidingTabs(swarmBox);
+    } else {
+      swarmBox.classList.add('hidden');
+      swarmBox.innerHTML = '';
+    }
+  }
 
-  const swarmSwitch = d.swarm
-    ? `<div class="seg-tabs" data-sliding-tabs="1" style="width:auto;min-width:190px;">
-        <button class="seg-tab ${state.desktopViewMode === 'swarm' ? 'active' : ''}" data-dview="swarm" style="min-height:28px;padding:0 10px;font-size:12px;">${ico('users', 'ico-xs')}<span>Swarm 总览</span></button>
-        <button class="seg-tab ${state.desktopViewMode === 'chat' ? 'active' : ''}" data-dview="chat" style="min-height:28px;padding:0 10px;font-size:12px;">${ico('chat', 'ico-xs')}<span>主控对话</span></button>
-      </div>`
-    : '';
+  // 3. Topbar "···" session actions menu (consolidates former 2nd-layer contextBar)
+  if (moreWrap && moreMenu && moreBtn) {
+    moreWrap.classList.remove('hidden');
+    moreBtn.setAttribute('aria-expanded', state.sessionMoreOpen ? 'true' : 'false');
+    moreMenu.classList.toggle('hidden', !state.sessionMoreOpen);
+    if (state.sessionMoreOpen) {
+      const folderName = isLan
+        ? (targetObj.cwd ? targetObj.cwd.split('/').filter(Boolean).pop() || '/' : '/')
+        : (targetObj.projectName || '未归属项目');
+      const countLabel = isLan
+        ? `${targetObj.items?.length || 0} 条消息`
+        : (targetObj.tokens?.input ? `上下文 ${fmtTokens(targetObj.tokens.input)}` : `${targetObj.stepCount || 0} 步`);
+      moreMenu.innerHTML = `
+        <div class="session-more-meta">
+          <span class="session-more-folder">${ico('folder', 'ico-xs')}<span>${escapeHtml(folderName)}</span></span>
+          <span>${escapeHtml(countLabel)}</span>
+        </div>
+        <div class="session-more-sep"></div>
+        <button type="button" class="session-more-item" role="menuitem" id="ctxRenameBtn">${ico('edit', 'ico-xs')}<span>重命名会话</span></button>
+        <button type="button" class="session-more-item" role="menuitem" id="ctxPinBtn">${ico('pin', 'ico-xs')}<span>${targetObj.pinned ? '取消置顶' : '置顶会话'}</span></button>
+        <button type="button" class="session-more-item ${targetObj.starred ? 'star-active' : ''}" role="menuitem" id="ctxStarBtn">${ico(targetObj.starred ? 'starFilled' : 'star', 'ico-xs')}<span>${targetObj.starred ? '取消星标' : '添加星标'}</span></button>
+        <div class="session-more-sep"></div>
+        <button type="button" class="session-more-item" role="menuitem" id="ctxSearchBtn">${ico('search', 'ico-xs')}<span>在对话中搜索</span></button>
+        <button type="button" class="session-more-item" role="menuitem" id="ctxExportBtn">${ico('download', 'ico-xs')}<span>导出 Markdown</span></button>
+        <button type="button" class="session-more-item" role="menuitem" id="ctxCollapseAllBtn">${ico('chevronsDownUp', 'ico-xs')}<span>折叠全部步骤</span></button>
+        ${isDesk ? `<button type="button" class="session-more-item" role="menuitem" id="ctxRefreshBtn">${ico('refresh', 'ico-xs')}<span>立即同步记录</span></button>` : ''}
+        <div class="session-more-sep"></div>
+        <button type="button" class="session-more-item ${targetObj.archived ? '' : 'danger'}" role="menuitem" id="ctxArchiveBtn">${ico('archive', 'ico-xs')}<span>${targetObj.archived ? '取消归档' : '归档会话'}</span></button>
+      `;
+    }
+  }
 
-  const tokStr = d.tokens?.input ? `上下文 ${fmtTokens(d.tokens.input)}` : `${d.stepCount || 0} 步`;
-  const projBadge = d.projectName
-    ? `<span class="pill-badge" style="min-height:24px;padding:1px 8px;" title="${escapeHtml(d.workspacePath || d.projectName)}">${ico('folder', 'ico-xs')}<span>${escapeHtml(d.projectName)}</span></span>`
-    : '';
-  const subCount = (d.subagents || []).length;
-
-  bar.innerHTML = `
-    <div class="context-bar-left">
-      ${backBtn}
-      ${swarmSwitch}
-      ${projBadge}
-      <span>${escapeHtml(tokStr)}</span>
-    </div>
-    <div class="context-bar-right">
-      ${ctxBtwBtnHtml}
-      ${ctxToolsExtraHtml}
-      <button class="btn btn-ghost btn-xs ${d.starred ? 'star-active' : ''}" id="ctxStarBtn" title="星标/取消星标">${ico(d.starred ? 'starFilled' : 'star', 'ico-xs')}<span>${d.starred ? '已星标' : '星标'}</span></button>
-      <button class="btn btn-ghost btn-xs" id="ctxPinBtn" title="置顶/取消置顶">${ico('pin', 'ico-xs')}<span>${d.pinned ? '已置顶' : '置顶'}</span></button>
-      <button class="btn btn-ghost btn-xs" id="ctxRenameBtn" title="重命名">${ico('edit', 'ico-xs')}<span>重命名</span></button>
-      <button class="btn btn-ghost btn-xs" id="ctxArchiveBtn" title="${d.archived ? '取消归档' : '归档'}">${ico('archive', 'ico-xs')}<span>${d.archived ? '取消归档' : '归档'}</span></button>
-      <button class="btn btn-ghost btn-xs" id="ctxArtifactsBtn">${ico('box', 'ico-xs')}<span>产物 (${d.artifacts.length})</span></button>
-      ${subCount > 0 ? `<button class="btn btn-ghost btn-xs" id="ctxSubagentsBtn">${ico('cpu', 'ico-xs')}<span>子任务 (${subCount})</span></button>` : ''}
-      <button class="btn btn-ghost btn-xs" id="ctxRefreshBtn" title="立即刷新">${ico('refresh', 'ico-xs')}</button>
-    </div>
-  `;
-  syncSlidingTabs(bar);
+  // 4. Slim 1-line collapsible task steps progress bar
+  renderStepsBanner();
 }
 
 function renderPermissions() {
@@ -2734,7 +2988,6 @@ function renderComposerMeta() {
     extrasBtn.setAttribute('aria-expanded', state.composerExtrasOpen ? 'true' : 'false');
   }
   document.body.classList.toggle('composer-extras-open', state.composerExtrasOpen);
-  if (!state.composerExtrasOpen && state.modelPopoverOpen) hideModelPopover();
 
   const writable = getActiveWritableSession();
   const modelBtn = $('modelTierBtn');
@@ -2760,7 +3013,8 @@ function renderComposerMeta() {
       ? '输入任务派单给桌面端...'
       : '输入指令续聊...';
     if (!writable) {
-      $('ctxUsageBadge').textContent = state.activeDesktop.tokens?.input ? `${fmtTokens(state.activeDesktop.tokens.input)} tok` : '桌面镜像';
+      const inTok = state.activeDesktop.tokens?.input || 0;
+      $('ctxUsageBadge').textContent = inTok ? `${fmtTokens(inTok)} / 1M` : '';
       return;
     }
   } else {
@@ -2769,7 +3023,7 @@ function renderComposerMeta() {
 
   const s = writable;
   if (!s) {
-    $('ctxUsageBadge').textContent = '就绪';
+    $('ctxUsageBadge').textContent = '';
     return;
   }
 
@@ -3383,10 +3637,15 @@ async function dispatchMessagePayload({ text, atts = [], interrupt = false }) {
       } else if (!state.activeSession.items.some((x) => x.id === res.item.id)) {
         state.activeSession.items.push(res.item);
       }
-      if (res.title) state.activeSession.title = res.title;
+      if (res.title) {
+        state.activeSession.title = res.title;
+        updateLanListTitle(state.activeSession.id, res.title);
+      }
       state.activeSession.status = 'running';
+      state.activeSession.attentionState = 'running';
       bumpConversationActivityLocal(state.activeSession.id);
       renderTopbar();
+      renderActiveTasksPill();
       renderComposerState();
       renderChat(true);
     }
@@ -4167,17 +4426,54 @@ function openArchiveConfirmModal(targetObj, annUrl, reloadLists) {
 }
 
 function openActiveTasksModal() {
-  const running = buildUnifiedConversations().filter((c) => c.isActive && !c.archived);
-  openModal('当前运行中任务', `
-    ${running.length ? `
+  const all = buildUnifiedConversations().filter((c) => !c.archived);
+  const currentConv = all.find((c) => isCurrentConv(c)) || null;
+  const others = all
+    .filter((c) => !isCurrentConv(c) && getConvAttention(c) !== 'idle')
+    .sort((a, b) => {
+      const pa = ATTENTION_META[getConvAttention(a)].priority;
+      const pb = ATTENTION_META[getConvAttention(b)].priority;
+      if (pa !== pb) return pa - pb;
+      return (Date.parse(b.lastActivityAt || b.updatedAt || 0) || 0) - (Date.parse(a.lastActivityAt || a.updatedAt || 0) || 0);
+    });
+
+  const renderTaskRow = (c, isCurrent = false) => {
+    const att = getConvAttention(c);
+    const meta = ATTENTION_META[att];
+    const jumpAttr = c._kind === 'lan'
+      ? `data-jump-lan="${escapeHtml(c.id)}" data-cwd="${escapeHtml(c.cwd || '')}"`
+      : `data-jump-desk="${escapeHtml(c.id)}"`;
+    const subParts = [c.projectName || ''];
+    if (c.hasSwarm) subParts.push('Swarm');
+    const subText = subParts.filter(Boolean).join(' · ') || '会话';
+    return `
+      <button type="button" class="session-item task-modal-row ${isCurrent ? 'active is-current' : ''}" ${jumpAttr}>
+        <div class="session-item-top">
+          <span class="dot ${meta.dotCls}"></span>
+          <span class="session-item-title">${escapeHtml(c.title)}</span>
+          ${isCurrent ? '<span class="session-current-tag">当前</span>' : ''}
+          <span class="session-state-tag ${att}">${meta.label}</span>
+        </div>
+        <div class="session-item-meta">
+          <span>${escapeHtml(subText)}</span>
+          <span>${relTime(c.lastActivityAt || c.updatedAt)}</span>
+        </div>
+      </button>
+    `;
+  };
+
+  const ordered = [];
+  if (currentConv) ordered.push(renderTaskRow(currentConv, true));
+  for (const c of others) ordered.push(renderTaskRow(c, false));
+
+  const activeTotal = all.filter((c) => getConvAttention(c) !== 'idle').length;
+  openModal('进行中与待处理会话', `
+    ${ordered.length ? `
       <div class="card-block">
-        <strong style="font-size:13px;">活跃会话 (${running.length})</strong>
-        ${running.map((c) => `
-          <button class="session-item" ${c._kind === 'lan' ? `data-jump-lan="${escapeHtml(c.id)}" data-cwd="${escapeHtml(c.cwd || '')}"` : `data-jump-desk="${escapeHtml(c.id)}"`}>
-            <div class="session-item-top"><span class="dot running"></span><span class="session-item-title">${escapeHtml(c.title)}</span></div>
-            <div class="session-item-meta"><span>${c.hasSwarm ? 'Swarm 协作' : c._kind === 'lan' ? '本地新建会话' : c.linkedBusy ? '原地续聊执行中' : '桌面会话'}</span><span>${relTime(c.updatedAt)}</span></div>
-          </button>
-        `).join('')}
+        <div class="row-between">
+          <strong style="font-size:13px;">状态总览（当前会话置顶 · 共 ${activeTotal} 个进行中/待处理）</strong>
+        </div>
+        ${ordered.join('')}
       </div>
     ` : '<div style="color:var(--text-muted);font-size:13.5px;">当前所有会话均处于空闲状态。</div>'}
   `);
@@ -4952,11 +5248,33 @@ async function openSettingsModal() {
   };
 }
 
-// --- Mobile Drawers ---
+// --- Mobile Drawers & Sidebar Active Focus ---
+function focusActiveSessionInSidebar() {
+  const all = buildUnifiedConversations();
+  const activeItem = all.find((c) => isCurrentConv(c));
+  if (activeItem && state.groupMode === 'project') {
+    const grpKey = (state.sortMode === 'pinned_updated' && state.filterMode !== 'archived' && activeItem.pinned)
+      ? '__pinned__'
+      : (activeItem.projectId || 'outside-of-project');
+    if (state.collapsedProjects.has(grpKey)) {
+      state.collapsedProjects.delete(grpKey);
+      saveSetToStorage('agylan_collapsed_proj', state.collapsedProjects);
+      renderSidebar();
+    }
+  }
+  requestAnimationFrame(() => {
+    const activeEl = $('sidebarList')?.querySelector('.session-item.active');
+    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  });
+}
+
 function openSidebar() {
   $('sidebar').classList.add('open');
   $('mobileBackdrop').classList.remove('hidden');
   syncDrawerFocusBlur();
+  focusActiveSessionInSidebar();
 }
 
 function closeMobileDrawers() {
@@ -5015,11 +5333,56 @@ function wireEvents() {
     searchTimer = setTimeout(() => loadDesktopSessions(), 260);
   });
 
-  $('contextBarToggle').onclick = () => {
-    state.contextBarOpen = !state.contextBarOpen;
-    sfx.toggle(state.contextBarOpen);
-    renderContextBar();
+  $('backParentBtn').onclick = () => {
+    const prev = state.desktopNavStack.pop();
+    if (prev) openDesktopConversation(prev.id, { resetStack: false });
   };
+
+  $('sessionMoreBtn').onclick = (e) => {
+    e.stopPropagation();
+    state.sessionMoreOpen = !state.sessionMoreOpen;
+    sfx.tap();
+    renderContextBar();
+    syncPopoverFocusBlur();
+  };
+
+  $('swarmViewToggle').addEventListener('click', (e) => {
+    const dview = e.target.closest('[data-dview]');
+    if (dview) {
+      state.desktopViewMode = dview.dataset.dview;
+      sfx.tap();
+      renderContextBar();
+      renderChat(false);
+      triggerStagePush($('chatInner'));
+      if (state.desktopViewMode === 'swarm' && state.swarmSubTab === 'overview') {
+        $('chatScroll').scrollTop = 0;
+      } else {
+        scrollToBottom(true);
+      }
+      return;
+    }
+    const lview = e.target.closest('[data-lview]');
+    if (lview) {
+      state.lanViewMode = lview.dataset.lview;
+      sfx.tap();
+      renderContextBar();
+      renderChat(false);
+      triggerStagePush($('chatInner'));
+      if (state.lanViewMode === 'swarm' && state.swarmSubTab === 'overview') {
+        $('chatScroll').scrollTop = 0;
+      } else {
+        scrollToBottom(true);
+      }
+    }
+  });
+
+  $('stepsBannerWrap').addEventListener('click', (e) => {
+    if (e.target.closest('#stepsBannerToggle')) {
+      state.stepsBannerOpen = !state.stepsBannerOpen;
+      sfx.tap();
+      renderStepsBanner();
+    }
+  });
 
   $('composerExtrasBtn').onclick = () => {
     state.composerExtrasOpen = !state.composerExtrasOpen;
@@ -5145,69 +5508,28 @@ function wireEvents() {
   });
   $('btwPanelSendBtn').onclick = submitBtwFromPanel;
 
-  // Context bar delegation (Swarm switch, Pin, Star, Rename, Archive, Back to Parent — works for both Desktop & LAN)
-  $('contextBar').addEventListener('click', async (e) => {
-    const dview = e.target.closest('[data-dview]');
-    if (dview) {
-      state.desktopViewMode = dview.dataset.dview;
-      sfx.tap();
-      renderContextBar();
-      renderChat(false);
-      triggerStagePush($('chatInner'));
-      if (state.desktopViewMode === 'swarm' && state.swarmSubTab === 'overview') {
-        $('chatScroll').scrollTop = 0;
-      } else {
-        scrollToBottom(true);
-      }
-      return;
-    }
-    const lview = e.target.closest('[data-lview]');
-    if (lview) {
-      state.lanViewMode = lview.dataset.lview;
-      sfx.tap();
-      renderContextBar();
-      renderChat(false);
-      triggerStagePush($('chatInner'));
-      if (state.lanViewMode === 'swarm' && state.swarmSubTab === 'overview') {
-        $('chatScroll').scrollTop = 0;
-      } else {
-        scrollToBottom(true);
-      }
-      return;
-    }
-    if (e.target.closest('#ctxBackParent')) {
-      const prev = state.desktopNavStack.pop();
-      if (prev) openDesktopConversation(prev.id, { resetStack: false });
-      return;
-    }
+  // Topbar "···" session actions menu delegation (Pin, Star, Rename, Search, Export, Collapse, Refresh, Archive)
+  $('sessionMoreMenu').addEventListener('click', async (e) => {
+    e.stopPropagation();
     if (e.target.closest('#ctxRefreshBtn')) {
+      hideSessionMoreMenu();
       await refreshActiveDesktopSilent();
       showToast('已同步最新记录', 1200);
       return;
     }
-    if (e.target.closest('#ctxBtwBtn')) {
-      sfx.modalOpen();
-      openBtwPanel({ focusInput: true });
-      return;
-    }
     if (e.target.closest('#ctxSearchBtn')) {
+      hideSessionMoreMenu();
       openChatSearch();
       return;
     }
     if (e.target.closest('#ctxExportBtn')) {
+      hideSessionMoreMenu();
       exportCurrentConversationMarkdown();
       return;
     }
     if (e.target.closest('#ctxCollapseAllBtn')) {
+      hideSessionMoreMenu();
       collapseAllStepGroups();
-      return;
-    }
-    if (e.target.closest('#ctxArtifactsBtn')) {
-      openRightPane('artifacts');
-      return;
-    }
-    if (e.target.closest('#ctxSubagentsBtn')) {
-      openRightPane('subagents');
       return;
     }
 
@@ -5220,6 +5542,7 @@ function wireEvents() {
     const reloadLists = () => (isLan ? loadLanSessions() : loadDesktopSessions());
 
     if (e.target.closest('#ctxStarBtn')) {
+      hideSessionMoreMenu();
       try {
         const nextStarred = !targetObj.starred;
         await api(annUrl, {
@@ -5236,6 +5559,7 @@ function wireEvents() {
       return;
     }
     if (e.target.closest('#ctxPinBtn')) {
+      hideSessionMoreMenu();
       try {
         const nextPinned = !targetObj.pinned;
         await api(annUrl, {
@@ -5252,10 +5576,12 @@ function wireEvents() {
       return;
     }
     if (e.target.closest('#ctxRenameBtn')) {
+      hideSessionMoreMenu();
       openRenameModal(targetObj, annUrl, reloadLists);
       return;
     }
     if (e.target.closest('#ctxArchiveBtn')) {
+      hideSessionMoreMenu();
       const nextArchived = !targetObj.archived;
       if (nextArchived) {
         openArchiveConfirmModal(targetObj, annUrl, reloadLists);
@@ -5701,6 +6027,7 @@ function wireEvents() {
           state.knownConfigOptions = res.configOptions;
         }
       }
+      renderTopbar();
       renderComposerMeta();
       renderModelPopover();
       return;
@@ -5721,6 +6048,7 @@ function wireEvents() {
           state.knownConfigOptions = res.configOptions;
         }
       }
+      renderTopbar();
       renderComposerMeta();
       hideModelPopover();
       showToast(`思考强度已切至 ${pickThought.textContent}`, 1400);
@@ -5730,6 +6058,9 @@ function wireEvents() {
   document.addEventListener('click', (e) => {
     if (state.sortMenuOpen && !e.target.closest('#sidebarSortControl')) {
       hideSortMenu();
+    }
+    if (state.sessionMoreOpen && !e.target.closest('#sessionMoreWrap')) {
+      hideSessionMoreMenu();
     }
     if (state.quotaTipsOpen && !e.target.closest('#quotaTipsPopover') && !e.target.closest('#quotaMini')) {
       hideQuotaTips();
@@ -6089,6 +6420,7 @@ function wireEvents() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (state.chatSearchOpen) { closeChatSearch(true); return; }
+      if (state.sessionMoreOpen) { hideSessionMoreMenu(); return; }
       if (state.sortMenuOpen) { hideSortMenu(); return; }
       if (state.quotaTipsOpen) { hideQuotaTips(); return; }
       if (state.modelPopoverOpen) { hideModelPopover(); return; }
@@ -6149,7 +6481,7 @@ function clTagClass(tag) {
 
 function buildChangelogTimelineHtml(data) {
   const entries = Array.isArray(data?.entries) ? data.entries : [];
-  const sub = `${data?.current_version || 'v2.7.0'} · 共 ${entries.length} 个版本记录 · 单一真源 CHANGELOG.md`;
+  const sub = `${data?.current_version || 'v2.8.0'} · 共 ${entries.length} 个版本记录 · 单一真源 CHANGELOG.md`;
   if (!entries.length) {
     return `<div class="cl-modal-sub">${escapeHtml(sub)}</div><div style="padding:24px;text-align:center;color:var(--text-dim);font-size:13px;">暂无更新日志记录</div>`;
   }
