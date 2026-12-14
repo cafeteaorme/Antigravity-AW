@@ -1,12 +1,12 @@
 {
-  "name": "antigravity-web",
-  "version": "2.11.0",
-  "description": "纯内网网页版 Antigravity 工作台（iPhone / iPad / 桌面浏览器直连，零外部 npm 依赖，支持桌面镜像、旁路提问、Swarm 与 AI Agent 一键部署）",
+  "name": "antigravity-aw",
+  "version": "2.11.1",
+  "description": "Antigravity AW（AnyWhere）— 随时随地直连的网页版 Antigravity 工作台（iPhone / iPad / 桌面浏览器，零外部 npm 依赖，支持桌面镜像、旁路提问、Swarm 与 AI Agent 一键部署）",
   "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/cafeteaorme/Antigravity-Web.git"
+    "url": "https://github.com/cafeteaorme/Antigravity-AW.git"
   },
   "scripts": {
     "start": "node server/index.mjs",

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   pokespire-ui.js — Refined Glass UI Engine for Antigravity Web
+   pokespire-ui.js — Refined Glass UI Engine (AW Workbench)
    Zero-heat pure math: GPU translate3d sliding capsules, desktop-only
    single-snapshot micro-tilt cards (never on chat text bubbles), SpireUIStack
    layered modal depth retreat, and 160ms golden-easing stage push.

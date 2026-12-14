@@ -1,4 +1,4 @@
-const CACHE = 'agy-lan-v2.11.0';
+const CACHE = 'agy-lan-v2.11.1';
 const SHELL = [
   './',
   './css/app.css',

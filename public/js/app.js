@@ -499,7 +499,7 @@ const lanUpdateGuard = window.SpireUpdateGuard
         confirmBtn: '确认更新',
         updatingBtn: '正在更新',
         laterBtn: '稍后',
-        ariaLabel: 'Antigravity LAN 版本更新提示',
+        ariaLabel: 'Antigravity AW 版本更新提示',
       },
       onAvailable: (info) => {
         state.pendingUpdate = {
@@ -3656,11 +3656,11 @@ function renderChat(autoScroll) {
     return;
   }
 
-  const verLabel = appVerMeta?.getAttribute('content') || 'v2.10.0';
+  const verLabel = appVerMeta?.getAttribute('content') || 'v2.11.0';
   inner.innerHTML = `
     <div class="empty-state">
-      <img src="icon.svg" alt="Antigravity" class="lock-logo" />
-      <h2>Antigravity LAN ${escapeHtml(verLabel)}</h2>
+      <img src="icon.svg" alt="Antigravity AW" class="lock-logo" />
+      <h2>Antigravity AW（AnyWhere）</h2>
       <p>在左侧选择一个会话继续对话，或点击「新建会话」从已有工作区快速开启 Agent 任务。</p>
     </div>
   `;

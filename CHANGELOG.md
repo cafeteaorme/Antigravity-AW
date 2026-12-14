@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.11.1] - 2026-12-14
+
+### Updated
+- **品牌与仓库正式更名为 `Antigravity AW（AnyWhere）`**：统一 Web 界面、PWA 名称、锁屏/欢迎页、Bark 通知标题与部署文档为 **Antigravity AW（AnyWhere）**（仓库地址 `cafeteaorme/Antigravity-AW`），保留原有配置路径确保无缝升级。
+- **Service Worker 升级至 `agy-lan-v2.11.1`**。
+
 ## [2.11.0] - 2026-12-14
 
 ### Added & Upgraded

@@ -1,13 +1,13 @@
 # AGENT_DEPLOY.md — AI Agent 自动化部署执行规程
 
 > 本文件专为 **AI Coding Agent**（Antigravity、Claude Code、Codex、Gemini CLI、Cursor 等）编写。  
-> 当用户要求你部署 **Antigravity Web** 时，请严格按下列 Phase 0 → Phase 5 顺序执行并做确定性验证，不要跳过验收步骤。
+> 当用户要求你部署 **Antigravity AW（AnyWhere）** 时，请严格按下列 Phase 0 → Phase 5 顺序执行并做确定性验证，不要跳过验收步骤。
 
 ---
 
 ## 目标与不变量
 
-- **目标**：在当前宿主机（macOS 或 Linux）上拉取、初始化、启动并验收 `Antigravity-Web` 本地内网工作台服务。
+- **目标**：在当前宿主机（macOS 或 Linux）上拉取、初始化、启动并验收 `Antigravity-AW`（Antigravity AnyWhere）工作台服务。
 - **零 npm 依赖**：绝对**不需要**运行 `npm install`（本项目无任何外部 npm 依赖）。
 - **硬性安全红线**：
   1. 绝不向任何 Git 仓库提交 `~/.config/antigravity-lan/` 下的文件或用户访问口令。
@@ -23,7 +23,7 @@
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| 安装目录 (`INSTALL_DIR`) | `$HOME/Antigravity-Web` | 仓库克隆路径 |
+| 安装目录 (`INSTALL_DIR`) | `$HOME/Antigravity-AW` | 仓库克隆路径 |
 | 监听端口 (`PORT`) | `8787` | 若 `8787` 已被其他非本服务进程占用，可改用 `8788` 并告知用户 |
 | 初始口令 (`INIT_PIN`) | 留空（自动生成 6 位随机口令） | 若用户提供了口令，通过 `AGY_LAN_INIT_PIN` 传入 |
 
@@ -53,18 +53,18 @@ curl -fsS --max-time 2 http://127.0.0.1:8787/api/health 2>/dev/null || echo "POR
 2. **若 `agy` CLI 缺失**：
    - 不阻断部署（桌面镜像视图与历史会话只读查看仍可正常启动），但必须在最终报告中明确提醒用户安装并登录 `agy` CLI 才能开启网页端多轮对话与旁路提问。
 3. **若端口 `8787` 已被非本服务进程占用**：
-   - 检查 `lsof -i :8787 -sTCP:LISTEN`（或 `ss -tlnp | grep 8787`）。若是旧版 Antigravity Web/LAN 服务，正常升级重启即可；若是其他无关程序，改用 `--port 8788`（或用户指定端口）。
+   - 检查 `lsof -i :8787 -sTCP:LISTEN`（或 `ss -tlnp | grep 8787`）。若是旧版 Antigravity AW / Web / LAN 服务，正常升级重启即可；若是其他无关程序，改用 `--port 8788`（或用户指定端口）。
 
 ---
 
 ## Phase 1：克隆或更新仓库
 
 ```bash
-INSTALL_DIR="${INSTALL_DIR:-$HOME/Antigravity-Web}"
+INSTALL_DIR="${INSTALL_DIR:-$HOME/Antigravity-AW}"
 if [ -d "$INSTALL_DIR/.git" ]; then
   git -C "$INSTALL_DIR" pull --ff-only
 else
-  git clone https://github.com/cafeteaorme/Antigravity-Web.git "$INSTALL_DIR"
+  git clone https://github.com/cafeteaorme/Antigravity-AW.git "$INSTALL_DIR"
 fi
 ```
 
@@ -152,7 +152,7 @@ tail -n 60 "$HOME/.config/antigravity-lan/logs/stderr.log" "$HOME/.config/antigr
 
 - **升级到最新版**：
   ```bash
-  git -C "$HOME/Antigravity-Web" pull --ff-only && "$HOME/bin/agy-lan" restart && "$HOME/bin/agy-lan" doctor
+  git -C "$HOME/Antigravity-AW" pull --ff-only && "$HOME/bin/agy-lan" restart && "$HOME/bin/agy-lan" doctor
   ```
 - **修改口令（非交互）**：
   ```bash

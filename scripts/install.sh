@@ -62,7 +62,7 @@ if [[ ! -t 0 ]]; then
   NON_INTERACTIVE=1
 fi
 
-echo "=== Antigravity Web 一键安装向导 ==="
+echo "=== Antigravity AW（AnyWhere）一键安装向导 ==="
 
 # 1. Check Node.js >= 22.5.0 (required for built-in node:sqlite)
 if ! command -v node >/dev/null 2>&1; then

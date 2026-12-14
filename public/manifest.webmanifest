@@ -1,7 +1,7 @@
 {
-  "name": "Antigravity Web",
-  "short_name": "Antigravity",
-  "description": "直连本机 Antigravity Agent 与桌面端会话镜像",
+  "name": "Antigravity AW",
+  "short_name": "Antigravity AW",
+  "description": "Antigravity AW（AnyWhere）— 随时随地直连本机 Antigravity Agent 与桌面端会话镜像",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -1,6 +1,6 @@
-# Antigravity Web
+# Antigravity AW（AnyWhere）
 
-面向 **iPhone / iPad / 局域网与 Tailscale 浏览器** 的纯内网网页版 Antigravity 工作台。  
+**Antigravity AW（AnyWhere）** 是面向 **iPhone / iPad / 局域网与 Tailscale 浏览器** 的随时随地直连 Antigravity 工作台。  
 **零外部 npm 依赖**，纯 Node.js（`>= 22.5`）驱动，不经过第三方云端中转、手机端免代理，直连你本机运行的 Antigravity 环境（支持 **macOS** 与 **Linux**）。
 
 ---
@@ -10,9 +10,9 @@
 如果你正在使用 **Antigravity、Claude Code、Codex、Gemini CLI、Cursor** 等任意支持终端命令的 AI Agent，直接复制下面这段话发给它即可自动完成环境体检、安装配置、常驻守护与健康验收：
 
 ```text
-请拉取仓库 https://github.com/cafeteaorme/Antigravity-Web 并严格按照仓库根目录的 AGENT_DEPLOY.md 执行部署：
+请拉取仓库 https://github.com/cafeteaorme/Antigravity-AW 并严格按照仓库根目录的 AGENT_DEPLOY.md 执行部署：
 1. 先检查本机 Node.js (>=22.5.0) 与 agy CLI 环境；
-2. 克隆到 ~/Antigravity-Web（或你推荐的工作目录），以非交互模式运行 ./scripts/install.sh --yes 完成初始化与开机常驻；
+2. 克隆到 ~/Antigravity-AW（或你推荐的工作目录），以非交互模式运行 ./scripts/install.sh --yes 完成初始化与开机常驻；
 3. 运行 agy-lan doctor 并校验 http://127.0.0.1:8787/api/health 返回 ok:true；
 4. 最后把本机地址、局域网 Wi-Fi 地址、Tailscale 地址（如有）、初始访问口令（若是首次自动生成）以及 iPhone 添加 PWA 的步骤整理给我。
 ```
@@ -21,7 +21,7 @@
 
 ---
 
-## 核心特性（v2.11.0）
+## 核心特性（v2.11.1）
 
 ### 1. 桌面端 Antigravity 1:1 实时镜像与联动
 - **原生 SQLite 索引直连 + 2 秒实时同步**：只读读取 `~/.gemini/antigravity/conversation_summaries.db` 与 `transcript_full.jsonl`，即使桌面端离线也保留官方标题、项目归属、真实工作区路径、步数与完整回复（无截断）。
@@ -71,8 +71,8 @@
    ```
 2. **克隆仓库并运行安装向导**：
    ```bash
-   git clone https://github.com/cafeteaorme/Antigravity-Web.git ~/Antigravity-Web
-   cd ~/Antigravity-Web
+   git clone https://github.com/cafeteaorme/Antigravity-AW.git ~/Antigravity-AW
+   cd ~/Antigravity-AW
    ./scripts/install.sh
    ```
 3. 安装脚本会自动完成：
@@ -101,8 +101,8 @@
    ```
 2. **克隆并执行安装脚本**：
    ```bash
-   git clone https://github.com/cafeteaorme/Antigravity-Web.git ~/Antigravity-Web
-   cd ~/Antigravity-Web
+   git clone https://github.com/cafeteaorme/Antigravity-AW.git ~/Antigravity-AW
+   cd ~/Antigravity-AW
    ./scripts/install.sh
    ```
    - 若系统启用了 `systemd --user`，脚本会自动生成 `~/.config/systemd/user/antigravity-lan.service` 并启动。
@@ -120,8 +120,8 @@
 适用于脚本自动化或 AI Agent 直接执行（不会卡在交互式口令提示）：
 
 ```bash
-git clone https://github.com/cafeteaorme/Antigravity-Web.git ~/Antigravity-Web
-cd ~/Antigravity-Web
+git clone https://github.com/cafeteaorme/Antigravity-AW.git ~/Antigravity-AW
+cd ~/Antigravity-AW
 AGY_LAN_INIT_PIN="请替换为你的口令" ./scripts/install.sh --yes
 ~/bin/agy-lan doctor
 ```
@@ -191,7 +191,7 @@ agy-lan uninstall-daemon  # 卸载开机自启守护进程
    - 桌面端重启后会刷新本地监听端口与 CSRF Token。运行过 `agy-lan install-hook` 后，只要在桌面端触发一次对话或工具调用，Hook 会自动静默续期；也可在桌面端终端执行 `agy-lan register-desktop`。
 4. **如何升级到最新版本？**
    ```bash
-   cd ~/Antigravity-Web
+   cd ~/Antigravity-AW
    git pull --ff-only
    agy-lan restart
    ```

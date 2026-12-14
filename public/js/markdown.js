@@ -1,4 +1,4 @@
-// Rich zero-dependency safe Markdown & Syntax Highlighter for Antigravity LAN
+// Rich zero-dependency safe Markdown & Syntax Highlighter (AW Workbench)
 import { ico } from './icons.js';
 
 export function escapeHtml(str) {

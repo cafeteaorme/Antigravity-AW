@@ -80,13 +80,13 @@ export function normalizeBarkEndpoint(rawUrl) {
 }
 
 function buildBarkPayload({ title, body, group, sound, url, extraParams = {}, deviceKey = '', isPushApi = false }) {
-  const cleanTitle = String(title || 'Antigravity').trim().slice(0, 120);
+  const cleanTitle = String(title || 'Antigravity AW').trim().slice(0, 120);
   const cleanBody = String(body || '').trim().slice(0, 1000) || cleanTitle;
   const payload = {
     ...extraParams,
     title: cleanTitle,
     body: cleanBody,
-    group: group || extraParams.group || 'Antigravity',
+    group: group || extraParams.group || 'Antigravity AW',
     sound: sound || extraParams.sound || 'bell',
   };
   if (url) payload.url = url;
@@ -101,7 +101,7 @@ function buildBarkPayload({ title, body, group, sound, url, extraParams = {}, de
   return payload;
 }
 
-export async function sendBark({ title, body, group = 'Antigravity', url = '', convId = '' }) {
+export async function sendBark({ title, body, group = 'Antigravity AW', url = '', convId = '' }) {
   const cfg = getConfig();
   const bark = cfg.bark || {};
   if (!bark.enabled || !bark.url) return { sent: false, reason: 'disabled' };
@@ -143,9 +143,9 @@ export async function testBark(customUrl, sound = 'bell') {
     throw new Error('Bark 地址需以 https:// 或 http:// 开头');
   }
   const payload = buildBarkPayload({
-    title: 'Antigravity 内网版',
+    title: 'Antigravity AW',
     body: 'Bark 推送测试成功！任务完成、等待选择或审批时将推送真实标题与回复摘要。',
-    group: 'Antigravity',
+    group: 'Antigravity AW',
     sound,
     extraParams: target.extraParams,
     deviceKey: target.deviceKey,

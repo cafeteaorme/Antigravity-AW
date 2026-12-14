@@ -80,7 +80,7 @@ write_systemd_unit() {
   mkdir -p "$(dirname "$SYSTEMD_UNIT_PATH")"
   cat > "$SYSTEMD_UNIT_PATH" <<EOF
 [Unit]
-Description=Antigravity Web / LAN Workbench
+Description=Antigravity AW (AnyWhere) Workbench
 After=network-online.target
 Wants=network-online.target
 
