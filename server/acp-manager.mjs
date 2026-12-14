@@ -1408,22 +1408,29 @@ export class AcpManager extends EventEmitter {
     return { contextText, cwd: sess.cwd, title: sess.title };
   }
 
-  buildHandoffSummaryFromSession(sessionId) {
+  buildHandoffSummaryFromSession(sessionId, { maxMessages = 8, maxChars = 6000 } = {}) {
     const sess = this.sessions.get(sessionId);
-    if (!sess) return { summary: '', cwd: '', title: '' };
-    const recent = (sess.items || [])
-      .filter((it) => (it.type === 'user' || it.type === 'assistant') && !it.isQuestionEcho && String(it.text || '').trim())
-      .slice(-8)
+    if (!sess) return { summary: '', cwd: '', title: '', messageCount: 0, modelId: '', thoughtLevel: '' };
+    const filtered = (sess.items || [])
+      .filter((it) => (it.type === 'user' || it.type === 'assistant') && !it.isQuestionEcho && String(it.text || '').trim());
+    const recent = filtered
+      .slice(-Math.max(2, Number(maxMessages) || 8))
       .map((it) => {
         const role = it.type === 'user' ? '用户' : 'Antigravity';
-        const limit = it.type === 'user' ? 600 : 1200;
+        const limit = it.type === 'user' ? 700 : 1400;
         return `### ${role}\n${String(it.text || '').trim().slice(0, limit)}`;
       })
       .join('\n\n');
+    const opts = Array.isArray(sess.configOptions) ? sess.configOptions : [];
+    const modelId = opts.find((o) => o.id === 'model')?.currentValue || sess.modelId || '';
+    const thoughtLevel = opts.find((o) => o.id === 'thought_level')?.currentValue || '';
     return {
-      summary: recent.slice(0, 6000),
+      summary: recent.slice(0, Math.max(1000, Number(maxChars) || 6000)),
       cwd: sess.cwd || '',
       title: sess.title || '',
+      messageCount: filtered.length,
+      modelId,
+      thoughtLevel,
     };
   }
 

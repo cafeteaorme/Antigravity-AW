@@ -1221,6 +1221,81 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, result.ok ? 200 : 503, result);
   }
 
+  // --- One-Click Sync LAN Session (or Linked Continuation) to Desktop Antigravity ---
+  if ((m = p.match(/^\/api\/sessions\/([^/]+)\/sync-to-desktop$/)) && method === 'POST') {
+    const sessionId = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 65536);
+    const mode = body.mode === 'continue' ? 'continue' : 'archive';
+    const followUp = String(body.followUp || '').trim();
+    const archiveSource = Boolean(body.archiveSource);
+    const cwdHint = String(body.cwd || '').trim();
+
+    if (!acp.sessions.has(sessionId)) {
+      try {
+        await acp.loadSession(sessionId, cwdHint || '');
+      } catch {
+        // Fallback if session is not reloadable from disk
+      }
+    }
+    const extracted = acp.buildHandoffSummaryFromSession(sessionId, { maxMessages: 14, maxChars: 9000 });
+    const cwd = cwdHint || extracted.cwd || getConfig().defaultCwd || '';
+    const title = String(body.title || extracted.title || '内网同步会话').trim().slice(0, 80);
+    const diffSnippet = cwd ? await getCompactGitDiffSnippet(cwd, 2400).catch(() => '') : '';
+
+    const parts = [
+      `以下是从 Antigravity AW 内网版会话（ID: \`${sessionId}\`）同步到桌面端的完整上下文：`,
+      title ? `- **原会话标题**：${title}` : '',
+      cwd ? `- **工作目录**：\`${cwd}\`` : '',
+      extracted.summary ? `\n## 近期讨论与执行记录\n\n${extracted.summary}` : '',
+      diffSnippet ? `\n## 当前工作区改动摘要（Git Diff）\n\n\`\`\`diff\n${diffSnippet}\n\`\`\`` : '',
+      mode === 'continue' && followUp
+        ? `\n## 接下来的任务\n\n${followUp}`
+        : '\n---\n请简要确认（1-2 句话）已完整接手以上会话上下文，不要改动任何文件，等待我的下一步指令。',
+    ].filter(Boolean);
+    const syncPrompt = parts.join('\n');
+
+    const routeDecision = await evaluateNewSessionRoute({ cwd, preferredRoute: 'desktop' }).catch(() => null);
+    const model = String(body.model || extracted.modelId || 'pro').trim() || 'pro';
+    const thoughtLevel = String(body.thoughtLevel || extracted.thoughtLevel || '').trim();
+
+    const result = await dispatchToDesktop({
+      title,
+      model,
+      thoughtLevel,
+      prompt: syncPrompt,
+      projectId: String(body.projectId || routeDecision?.matchedProjectId || '').trim(),
+      cwd,
+    });
+
+    if (!result.ok) {
+      return sendJson(res, 503, {
+        ...result,
+        syncPrompt,
+        title,
+        cwd,
+        messageCount: extracted.messageCount || 0,
+      });
+    }
+
+    if (result.id) {
+      setHandoffLink(result.id, sessionId);
+      desktopWatcher.watch(result.id);
+      broadcastSse({ type: 'desktop_conversation_updated', conversationId: result.id });
+    }
+    if (archiveSource) {
+      upsertAnnotation(sessionId, { archived: true });
+      broadcastSse({ type: 'sessions_changed' });
+    }
+
+    return sendJson(res, 200, {
+      ...result,
+      sourceSessionId: sessionId,
+      archivedSource: archiveSource,
+      messageCount: extracted.messageCount || 0,
+      syncPrompt,
+    });
+  }
+
   // --- Workspace Git (Read-Only) & Fuzzy Search ---
   if (p === '/api/workspace/git-status' && method === 'GET') {
     const cwd = urlObj.searchParams.get('cwd') || getConfig().defaultCwd || '';

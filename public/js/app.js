@@ -244,6 +244,7 @@ const state = {
   gitStatus: null,
   gitStatusCwd: '',
   gitStatusLoading: false,
+  lanSyncDismissed: new Set(),
   gitSectionOpen: true,
   atFileOpen: false,
   atFileQuery: '',
@@ -2909,6 +2910,7 @@ function renderContextBar() {
         <button type="button" class="session-more-item" role="menuitem" id="ctxSearchBtn">${ico('search', 'ico-xs')}<span>在对话中搜索</span></button>
         <button type="button" class="session-more-item" role="menuitem" id="ctxExportBtn">${ico('download', 'ico-xs')}<span>导出 Markdown</span></button>
         <button type="button" class="session-more-item" role="menuitem" id="ctxCollapseAllBtn">${ico('chevronsDownUp', 'ico-xs')}<span>折叠全部步骤</span></button>
+        ${(isLan || Boolean(state.linkedSession)) ? `<button type="button" class="session-more-item" role="menuitem" id="ctxSyncDesktopBtn">${ico('monitor', 'ico-xs')}<span>同步到桌面端</span></button>` : ''}
         ${(state.peerStatus?.online || state.peerStatus?.configured) ? `<button type="button" class="session-more-item" role="menuitem" id="ctxHandoffCodexBtn">${ico('cornerDownRight', 'ico-xs')}<span>移交到 Codex 编码</span></button>` : ''}
         ${isDesk ? `<button type="button" class="session-more-item" role="menuitem" id="ctxRefreshBtn">${ico('refresh', 'ico-xs')}<span>立即同步记录</span></button>` : ''}
         <div class="session-more-sep"></div>
@@ -2917,8 +2919,239 @@ function renderContextBar() {
     }
   }
 
-  // 4. Slim 1-line collapsible task steps progress bar
+  // 4. Slim 1-line collapsible task steps progress bar + LAN-to-Desktop sync hint
   renderStepsBanner();
+  renderLanSyncBanner();
+}
+
+function getSyncableLanSession() {
+  if (state.activeKind === 'lan' && state.activeSession) {
+    return {
+      sessionId: state.activeSession.id,
+      title: state.activeSession.title || '',
+      cwd: state.activeSession.cwd || '',
+      isLinkedContinuation: false,
+    };
+  }
+  if (state.activeKind === 'desktop' && state.linkedSession && (state.linkedSession.items || []).length > 0) {
+    return {
+      sessionId: state.linkedSession.id,
+      title: state.activeDesktop?.title || state.linkedSession.title || '',
+      cwd: state.activeDesktop?.workspacePath || state.linkedSession.cwd || '',
+      isLinkedContinuation: true,
+    };
+  }
+  return null;
+}
+
+function renderLanSyncBanner() {
+  const el = $('lanSyncBanner');
+  if (!el) return;
+  const info = getSyncableLanSession();
+  if (!info || state.lanSyncDismissed.has(info.sessionId)) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const msg = info.isLinkedContinuation
+    ? '含内网续聊内容 · 可同步为桌面版原生会话'
+    : '仅存于内网引擎 · 桌面版暂不可见';
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="lan-sync-banner-text">${ico('monitor', 'ico-xs')}<span>${escapeHtml(msg)}</span></div>
+    <div class="lan-sync-banner-actions">
+      <button type="button" class="btn btn-primary btn-xs" id="lanSyncBannerBtn">${ico('cornerDownRight', 'ico-xs')}<span>同步到桌面端</span></button>
+      <button type="button" class="icon-btn btw-mini-btn" id="lanSyncDismissBtn" title="隐藏提示" aria-label="隐藏提示">${ico('close', 'ico-xs')}</button>
+    </div>
+  `;
+  $('lanSyncBannerBtn')?.addEventListener('click', () => {
+    sfx.tap();
+    openSyncToDesktopModal(info);
+  });
+  $('lanSyncDismissBtn')?.addEventListener('click', () => {
+    sfx.tap();
+    state.lanSyncDismissed.add(info.sessionId);
+    renderLanSyncBanner();
+  });
+}
+
+async function openSyncToDesktopModal(infoOverride = null) {
+  const info = infoOverride || getSyncableLanSession();
+  if (!info?.sessionId) {
+    showToast('当前会话已是桌面端原生会话，无需同步', 2400);
+    return;
+  }
+
+  let bridgeOnline = false;
+  let bridgeReason = '正在检测桌面端连接...';
+  let matchedProjectName = '';
+  let matchedProjectId = '';
+  let syncMode = 'archive';
+  let cachedFallbackPrompt = '';
+
+  const probeBridge = async () => {
+    try {
+      const [st, rt] = await Promise.all([
+        api('/api/desktop/bridge/status'),
+        api(`/api/new-session/route?cwd=${encodeURIComponent(info.cwd || '')}&preferred=desktop`),
+      ]);
+      bridgeOnline = Boolean(st?.online);
+      bridgeReason = st?.reason || (bridgeOnline ? '桌面端桥接在线' : '桌面端桥接离线');
+      matchedProjectName = rt?.matchedProjectName || '';
+      matchedProjectId = rt?.matchedProjectId || '';
+    } catch (err) {
+      bridgeOnline = false;
+      bridgeReason = err?.message || '检测桌面桥接失败';
+    }
+  };
+
+  await probeBridge();
+
+  const renderModalHtml = () => {
+    const statusCls = bridgeOnline ? 'is-online' : 'is-offline';
+    const statusText = bridgeOnline
+      ? `桌面端在线${matchedProjectName ? ` · 目标项目：${matchedProjectName}` : ''}`
+      : `桌面端桥接离线（${bridgeReason}）`;
+    return `
+      <div class="sync-desk-form">
+        <div class="sync-desk-status ${statusCls}">
+          <div class="sync-desk-status-main">
+            <span class="dot ${bridgeOnline ? 'running' : 'idle'}"></span>
+            <span>${escapeHtml(statusText)}</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" id="syncDeskRefreshBtn">${ico('refresh', 'ico-xs')}<span>重测</span></button>
+        </div>
+        ${!bridgeOnline ? `
+          <div class="sync-desk-offline-tip">
+            在桌面端 Antigravity 随便发一句话，或在桌面终端执行 <code>agy-lan register-desktop</code> 即可唤醒桥接；也可以直接点击下方「复制上下文」手动粘贴到桌面端。
+          </div>
+        ` : ''}
+        <div class="field">
+          <label for="syncDeskTitleInput">桌面端会话标题</label>
+          <input id="syncDeskTitleInput" type="text" value="${escapeHtml(info.title || '内网同步会话')}" maxlength="80" placeholder="输入同步到桌面端后的会话标题" />
+        </div>
+        <div class="field">
+          <label>同步方式</label>
+          <div class="net-route-seg" role="radiogroup" aria-label="同步方式">
+            <button type="button" class="seg-btn ${syncMode === 'archive' ? 'active' : ''}" data-sync-mode="archive">仅同步待命（推荐）</button>
+            <button type="button" class="seg-btn ${syncMode === 'continue' ? 'active' : ''}" data-sync-mode="continue">同步并继续执行</button>
+          </div>
+        </div>
+        <div class="field ${syncMode === 'continue' ? '' : 'hidden'}" id="syncDeskFollowUpField">
+          <label for="syncDeskFollowUpInput">下一步指令（同步后立即让桌面端执行）</label>
+          <textarea id="syncDeskFollowUpInput" rows="3" placeholder="例如：请基于刚才的讨论继续优化并提交..."></textarea>
+        </div>
+        <label class="sync-desk-check">
+          <input id="syncDeskArchiveCheck" type="checkbox" ${info.isLinkedContinuation ? '' : 'checked'} />
+          <span>同步成功后自动归档原内网副本（避免侧栏重复显示两条）</span>
+        </label>
+        <div class="sync-desk-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="syncDeskCancelBtn">取消</button>
+          ${!bridgeOnline ? `<button type="button" class="btn btn-ghost btn-sm" id="syncDeskCopyBtn">${ico('copy', 'ico-xs')}<span>复制上下文</span></button>` : ''}
+          <button type="button" class="btn btn-primary btn-sm" id="syncDeskSubmitBtn" ${bridgeOnline ? '' : 'disabled'}>${ico('monitor', 'ico-xs')}<span>立即同步到桌面端</span></button>
+        </div>
+      </div>
+    `;
+  };
+
+  const mountModal = () => {
+    openModal('一键同步内网会话到桌面端', renderModalHtml(), (body) => {
+      body.querySelector('#syncDeskCancelBtn')?.addEventListener('click', () => closeModal());
+      body.querySelector('#syncDeskRefreshBtn')?.addEventListener('click', async () => {
+        sfx.tap();
+        await probeBridge();
+        mountModal();
+      });
+      body.querySelectorAll('[data-sync-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          sfx.tap();
+          syncMode = btn.getAttribute('data-sync-mode') === 'continue' ? 'continue' : 'archive';
+          body.querySelectorAll('[data-sync-mode]').forEach((b) => b.classList.toggle('active', b.getAttribute('data-sync-mode') === syncMode));
+          body.querySelector('#syncDeskFollowUpField')?.classList.toggle('hidden', syncMode !== 'continue');
+        });
+      });
+      body.querySelector('#syncDeskCopyBtn')?.addEventListener('click', async () => {
+        sfx.tap();
+        try {
+          let textToCopy = cachedFallbackPrompt;
+          if (!textToCopy) {
+            const resp = await fetch(toRelUrl(`/api/sessions/${encodeURIComponent(info.sessionId)}/sync-to-desktop`), {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                mode: syncMode,
+                title: body.querySelector('#syncDeskTitleInput')?.value?.trim() || info.title,
+                followUp: body.querySelector('#syncDeskFollowUpInput')?.value?.trim() || '',
+                cwd: info.cwd,
+              }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            textToCopy = data.syncPrompt || '';
+          }
+          if (!textToCopy) throw new Error('未能提取上下文');
+          await navigator.clipboard.writeText(textToCopy);
+          showToast('已复制完整同步上下文，直接粘贴到桌面端即可', 2600);
+        } catch (err) {
+          showToast(err?.message || '复制失败', 2600);
+        }
+      });
+      body.querySelector('#syncDeskSubmitBtn')?.addEventListener('click', async () => {
+        const submitBtn = body.querySelector('#syncDeskSubmitBtn');
+        const titleVal = body.querySelector('#syncDeskTitleInput')?.value?.trim() || info.title || '内网同步会话';
+        const followUpVal = body.querySelector('#syncDeskFollowUpInput')?.value?.trim() || '';
+        const archiveSource = Boolean(body.querySelector('#syncDeskArchiveCheck')?.checked);
+        if (syncMode === 'continue' && !followUpVal) {
+          showToast('请填写下一步指令，或切换为「仅同步待命」', 2400);
+          return;
+        }
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = '正在同步到桌面端...';
+        }
+        try {
+          const resp = await fetch(toRelUrl(`/api/sessions/${encodeURIComponent(info.sessionId)}/sync-to-desktop`), {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mode: syncMode,
+              title: titleVal,
+              followUp: followUpVal,
+              archiveSource,
+              cwd: info.cwd,
+              projectId: matchedProjectId,
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            if (data.syncPrompt) cachedFallbackPrompt = data.syncPrompt;
+            bridgeOnline = false;
+            bridgeReason = data.error || '桌面端桥接离线';
+            showToast(data.error || '同步失败，可一键复制上下文手动粘贴', 3400);
+            mountModal();
+            return;
+          }
+          sfx.success();
+          closeModal();
+          showToast(`已同步到桌面端「${data.projectName || 'Antigravity'}」`, 2600);
+          await Promise.all([loadDesktopSessions(), loadLanSessions()]);
+          if (data.id) {
+            await openDesktopConversation(data.id, { resetStack: true });
+          }
+        } catch (err) {
+          sfx.error();
+          showToast(`同步失败：${err?.message || err}`, 3200);
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = `${ico('monitor', 'ico-xs')}<span>立即同步到桌面端</span>`;
+          }
+        }
+      });
+    });
+  };
+
+  mountModal();
 }
 
 function renderPermissions() {
@@ -7291,6 +7524,11 @@ function wireEvents() {
     if (e.target.closest('#ctxCollapseAllBtn')) {
       hideSessionMoreMenu();
       collapseAllStepGroups();
+      return;
+    }
+    if (e.target.closest('#ctxSyncDesktopBtn')) {
+      hideSessionMoreMenu();
+      await openSyncToDesktopModal();
       return;
     }
     if (e.target.closest('#ctxHandoffCodexBtn')) {

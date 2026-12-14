@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.13.0] - 2026-12-14
+
+### Added & Upgraded
+- **内网会话「一键同步到桌面端」**：新增 `POST /api/sessions/:id/sync-to-desktop`、纯内网会话顶部轻提示条与 `···` 菜单入口，支持将内网 `agy` 会话的近期上下文与精简 Git Diff 一键同步为桌面端原生会话（含「仅同步待命 / 同步并继续执行」、自动归档旧副本及离线一键复制上下文兜底）。
+- **Service Worker 升级至 `agy-lan-v2.13.0`**。
+
 ## [2.12.1] - 2026-12-14
 
 ### Fixed & Improved
