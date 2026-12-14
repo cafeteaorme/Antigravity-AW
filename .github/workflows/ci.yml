@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify Node.js >= 22.5 & built-in node:sqlite
+        run: |
+          node -v
+          node -e '
+            const [maj, min] = process.versions.node.split(".").map(Number);
+            if (maj < 22 || (maj === 22 && min < 5)) process.exit(1);
+            require("node:sqlite");
+            console.log("Node.js + node:sqlite OK:", process.versions.node);
+          '
+
+      - name: Syntax check all .mjs and .js files (Fail-Closed)
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+            const skip = new Set([".git", "node_modules"]);
+            const files = [];
+            function walk(dir) {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (skip.has(ent.name)) continue;
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(full);
+                else if (ent.isFile() && /\.(mjs|js)$/.test(ent.name)) files.push(full);
+              }
+            }
+            walk(".");
+            if (files.length === 0) {
+              console.error("Fail-Closed: no .mjs/.js files found");
+              process.exit(1);
+            }
+            for (const f of files) {
+              execFileSync(process.execPath, ["--check", f], { stdio: "inherit" });
+            }
+            console.log(`Syntax check passed (${files.length} JS/MJS files)`);
+          '
+
+      - name: Shell script syntax check (bash -n)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh scripts/agy-lan)
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "Fail-Closed: no shell scripts found" >&2
+            exit 1
+          fi
+          for s in "${scripts[@]}"; do
+            if [ -f "$s" ]; then
+              bash -n "$s"
+              echo "bash -n OK: $s"
+            fi
+          done
+
+      - name: Run zero-dependency unit tests
+        run: node --test tests/core.test.mjs

@@ -74,13 +74,30 @@ const TEXT_EXTS = new Set([
   '.editorconfig', '.plist', '.conf', '.cfg', '.srt', '.vtt',
 ]);
 
+const IS_DARWIN = process.platform === 'darwin';
+
 const SENSITIVE_BASENAMES = new Set([
   'auth-sessions.json',
+  'bridge.token',
+  'desktop-bridge.json',
   'id_rsa',
   'id_ed25519',
   'id_ecdsa',
   'id_dsa',
 ]);
+
+function normPathCase(p) {
+  const s = String(p || '');
+  return IS_DARWIN ? s.toLowerCase() : s;
+}
+
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+}
 
 function getMimeType(filePath) {
   const ext = path.extname(filePath).toLowerCase();
@@ -125,28 +142,78 @@ function normalizeRawLocalPath(rawPath) {
 
 function isPathWithin(target, root) {
   if (!target || !root) return false;
-  const rel = path.relative(root, target);
+  const rel = path.relative(normPathCase(root), normPathCase(target));
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function addPathVariants(set, p) {
+  if (!p) return;
+  const abs = path.resolve(String(p));
+  set.add(abs);
+  const real = safeRealpath(abs);
+  if (real) set.add(real);
+}
+
 function isSensitiveFile(resolvedPath) {
-  const home = os.homedir();
-  const base = path.basename(resolvedPath).toLowerCase();
+  const target = path.resolve(String(resolvedPath || ''));
+  const base = path.basename(target).toLowerCase();
   if (SENSITIVE_BASENAMES.has(base)) return true;
-  if (isPathWithin(resolvedPath, path.join(home, '.ssh'))) return true;
-  // Never expose AW's own auth config / credentials files via browse endpoint
-  const cfgRoots = [
-    path.join(home, '.config', 'antigravity-lan', 'config.json'),
-    path.join(home, '.config', 'codex-lan', 'config.json'),
-  ];
-  for (const cfgFile of cfgRoots) {
-    if (resolvedPath === cfgFile) return true;
+  if (base.endsWith('.pem')) return true;
+
+  const homeVariants = new Set();
+  addPathVariants(homeVariants, os.homedir());
+
+  const sensitiveDirs = new Set();
+  const sensitiveFiles = new Set();
+  for (const h of homeVariants) {
+    addPathVariants(sensitiveDirs, path.join(h, '.ssh'));
+    addPathVariants(sensitiveDirs, path.join(h, '.gnupg'));
+    addPathVariants(sensitiveFiles, path.join(h, '.aws', 'credentials'));
+    addPathVariants(sensitiveFiles, path.join(h, '.npmrc'));
+    addPathVariants(sensitiveFiles, path.join(h, '.netrc'));
+    addPathVariants(sensitiveFiles, path.join(h, '.codex', 'auth.json'));
+  }
+  if (process.env.CODEX_HOME) {
+    addPathVariants(sensitiveFiles, path.join(process.env.CODEX_HOME, 'auth.json'));
+  }
+
+  for (const dir of sensitiveDirs) {
+    if (isPathWithin(target, dir)) return true;
+  }
+  const normTarget = normPathCase(target);
+  for (const fp of sensitiveFiles) {
+    if (normTarget === normPathCase(fp)) return true;
+  }
+
+  // Never expose AW's own config/auth files; only allow their uploads/ subdir if accessed
+  const configDirs = new Set();
+  for (const h of homeVariants) {
+    addPathVariants(configDirs, path.join(h, '.config', 'antigravity-lan'));
+    addPathVariants(configDirs, path.join(h, '.config', 'codex-lan'));
+  }
+  if (process.env.AGY_LAN_CONFIG_DIR) {
+    addPathVariants(configDirs, process.env.AGY_LAN_CONFIG_DIR);
+  }
+  if (process.env.CODEX_LAN_CONFIG_DIR) {
+    addPathVariants(configDirs, process.env.CODEX_LAN_CONFIG_DIR);
+  }
+  for (const cfgDir of configDirs) {
+    if (isPathWithin(target, cfgDir)) {
+      const uploadsDir = path.join(cfgDir, 'uploads');
+      const realUploadsDir = safeRealpath(uploadsDir);
+      if (!isPathWithin(target, uploadsDir) && !isPathWithin(target, realUploadsDir)) {
+        return true;
+      }
+    }
   }
   return false;
 }
 
 function getAllowedRoots(extraRoots = []) {
   const home = os.homedir();
+  const normalizedExtra = (Array.isArray(extraRoots) ? extraRoots : [])
+    .map((r) => (typeof r === 'string' ? r : r?.path || ''))
+    .filter(Boolean);
   const raw = [
     home,
     os.tmpdir(),
@@ -154,24 +221,30 @@ function getAllowedRoots(extraRoots = []) {
     '/private/tmp',
     '/var/folders',
     '/private/var/folders',
-    ...extraRoots,
+    ...normalizedExtra,
   ].filter(Boolean);
   const out = [];
   const seen = new Set();
   for (const r of raw) {
     const abs = path.resolve(String(r));
-    if (!seen.has(abs)) {
-      seen.add(abs);
-      out.push(abs);
-    }
+    let canonical = '';
     try {
-      const real = fs.realpathSync(abs);
-      if (!seen.has(real)) {
-        seen.add(real);
-        out.push(real);
-      }
+      canonical = fs.realpathSync.native(abs);
     } catch {
-      // ignore missing optional roots
+      canonical = '';
+    }
+    const candidate = canonical || abs;
+    const key = normPathCase(candidate);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(candidate);
+    }
+    if (canonical && normPathCase(abs) !== key) {
+      const absKey = normPathCase(abs);
+      if (!seen.has(absKey)) {
+        seen.add(absKey);
+        out.push(abs);
+      }
     }
   }
   return out;
@@ -194,12 +267,14 @@ export function resolveAllowedLocalPath(rawPath, extraRoots = []) {
   try {
     stat = fs.statSync(resolved);
     exists = true;
-    realPath = fs.realpathSync(resolved);
+    realPath = fs.realpathSync.native(resolved);
   } catch {
     exists = false;
   }
 
-  const inAllowed = allowedRoots.some((root) => isPathWithin(realPath, root) || isPathWithin(resolved, root));
+  const inAllowed = exists
+    ? allowedRoots.some((root) => isPathWithin(realPath, root))
+    : allowedRoots.some((root) => isPathWithin(resolved, root));
   if (!inAllowed) {
     return { ok: false, statusCode: 403, error: '安全限制：仅允许访问用户目录、工作区或临时目录内的文件', resolved };
   }
@@ -331,10 +406,15 @@ export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], 
   let filePath = check.realPath;
   let stat = check.stat;
   if (check.isDir) {
-    const idx = path.join(filePath, 'index.html');
-    if (fs.existsSync(idx) && fs.statSync(idx).isFile()) {
-      filePath = idx;
-      stat = fs.statSync(idx);
+    const idxCandidate = path.join(filePath, 'index.html');
+    const idxCheck = resolveAllowedLocalPath(idxCandidate, extraRoots);
+    if (idxCheck.ok && idxCheck.isFile) {
+      filePath = idxCheck.realPath;
+      stat = idxCheck.stat;
+    } else if (!idxCheck.ok && idxCheck.statusCode === 403) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(idxCheck.error || 'Access denied');
+      return;
     } else {
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('目标路径是一个目录');
@@ -344,6 +424,7 @@ export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], 
 
   const mimeType = getMimeType(filePath);
   const fileName = path.basename(filePath);
+  const ext = path.extname(fileName).toLowerCase();
   const totalSize = stat.size;
 
   const commonHeaders = {
@@ -353,18 +434,41 @@ export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], 
     'X-Content-Type-Options': 'nosniff',
   };
 
+  // Isolate untrusted local HTML/SVG from AW same-origin cookies and /api/*
+  if (ext === '.svg') {
+    commonHeaders['Content-Security-Policy'] = 'sandbox';
+  } else if (ext === '.html' || ext === '.htm') {
+    commonHeaders['Content-Security-Policy'] = 'sandbox allow-scripts allow-forms allow-downloads allow-popups';
+  }
+
   if (download) {
     const asciiFallback = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
     commonHeaders['Content-Disposition'] = `attachment; filename="${asciiFallback || 'download'}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
   }
 
   const rangeHeader = req.headers.range;
-  if (rangeHeader && /^bytes=\d*-\d*$/i.test(String(rangeHeader).trim()) && totalSize > 0) {
-    const [rawStart, rawEnd] = String(rangeHeader).trim().slice(6).split('-');
+  if (rangeHeader && /^bytes=/i.test(String(rangeHeader).trim())) {
+    const rangeStr = String(rangeHeader).trim();
+    if (totalSize === 0 || !/^bytes=\d*-\d*$/i.test(rangeStr)) {
+      res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+      res.end();
+      return;
+    }
+    const [rawStart, rawEnd] = rangeStr.slice(6).split('-');
+    if (!rawStart && !rawEnd) {
+      res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+      res.end();
+      return;
+    }
     let start = rawStart ? Number.parseInt(rawStart, 10) : 0;
     let end = rawEnd ? Number.parseInt(rawEnd, 10) : totalSize - 1;
     if (!rawStart && rawEnd) {
       const suffix = Number.parseInt(rawEnd, 10);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+        res.end();
+        return;
+      }
       start = Math.max(0, totalSize - suffix);
       end = totalSize - 1;
     }
@@ -385,6 +489,7 @@ export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], 
       return;
     }
     const stream = fs.createReadStream(filePath, { start, end });
+    res.on('close', () => { if (!stream.destroyed) stream.destroy(); });
     stream.on('error', () => { if (!res.writableEnded) res.end(); });
     stream.pipe(res);
     return;
@@ -399,6 +504,7 @@ export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], 
     return;
   }
   const stream = fs.createReadStream(filePath);
+  res.on('close', () => { if (!stream.destroyed) stream.destroy(); });
   stream.on('error', () => { if (!res.writableEnded) res.end(); });
   stream.pipe(res);
 }
@@ -518,7 +624,6 @@ const HOP_BY_HOP_HEADERS = new Set([
   'transfer-encoding',
   'upgrade',
   'host',
-  'content-length',
 ]);
 
 function computeRelativeRootPrefix(subPath) {
@@ -574,13 +679,21 @@ function sendProxyErrorHtml(res, statusCode, title, detail) {
   res.end(html);
 }
 
-export function proxyLocalHttpService(req, res, portStr, restPath, searchStr, { selfPort = 0 } = {}) {
+export function proxyLocalHttpService(req, res, portStr, restPath, searchStr, { selfPort = 0, blockedPorts = [] } = {}) {
   const port = Number.parseInt(String(portStr || ''), 10);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return sendProxyErrorHtml(res, 400, '无效的本地端口号', `端口号 ${portStr} 不在有效范围（1-65535）内。`);
   }
   if (selfPort && port === Number(selfPort)) {
     return sendProxyErrorHtml(res, 400, '禁止回环代理当前工作台端口', `端口 ${port} 是当前工作台自身端口，请直接访问主页面。`);
+  }
+  const blockedSet = new Set(
+    (Array.isArray(blockedPorts) ? blockedPorts : [...(blockedPorts || [])])
+      .map((p) => Number(p))
+      .filter((p) => Number.isInteger(p) && p > 0),
+  );
+  if (blockedSet.has(port)) {
+    return sendProxyErrorHtml(res, 403, '禁止代理受保护的本机控制端口', `端口 ${port} 属于受保护的本机控制平面端口，已拒绝代理访问。`);
   }
 
   const targetPath = (restPath && restPath.startsWith('/') ? restPath : `/${restPath || ''}`) + (searchStr || '');
@@ -636,35 +749,67 @@ export function proxyLocalHttpService(req, res, portStr, restPath, searchStr, { 
       }
 
       const contentType = String(proxyRes.headers['content-type'] || '').toLowerCase();
+      const contentEnc = String(proxyRes.headers['content-encoding'] || '').trim().toLowerCase();
+      const isIdentityEnc = !contentEnc || contentEnc === 'identity';
       const isHtml = contentType.includes('text/html');
       const contentLen = Number(proxyRes.headers['content-length'] || 0);
 
-      if (isHtml && (!contentLen || contentLen <= MAX_PROXY_HTML_REWRITE_BYTES)) {
+      if (isHtml && isIdentityEnc && (!contentLen || contentLen <= MAX_PROXY_HTML_REWRITE_BYTES)) {
         const chunks = [];
         let total = 0;
-        proxyRes.on('data', (chunk) => {
+        let bypassed = false;
+        const onData = (chunk) => {
+          if (bypassed) return;
           total += chunk.length;
-          if (total <= MAX_PROXY_HTML_REWRITE_BYTES) chunks.push(chunk);
-        });
-        proxyRes.on('end', () => {
+          if (total > MAX_PROXY_HTML_REWRITE_BYTES) {
+            bypassed = true;
+            proxyRes.off('data', onData);
+            proxyRes.off('end', onEnd);
+            if (!res.headersSent) {
+              res.writeHead(status, respHeaders);
+            }
+            for (const prev of chunks) {
+              if (!res.writableEnded) res.write(prev);
+            }
+            chunks.length = 0;
+            if (!res.writableEnded) res.write(chunk);
+            proxyRes.pipe(res);
+            return;
+          }
+          chunks.push(chunk);
+        };
+        const onEnd = () => {
+          if (bypassed) return;
           const rawHtml = Buffer.concat(chunks).toString('utf8');
           const rewritten = rewriteHtmlRootRelativeUrls(rawHtml, relRootPrefix);
           const buf = Buffer.from(rewritten, 'utf8');
           delete respHeaders['content-encoding'];
+          delete respHeaders['content-length'];
           respHeaders['content-length'] = String(buf.length);
-          res.writeHead(status, respHeaders);
-          res.end(buf);
-        });
+          if (!res.headersSent) {
+            res.writeHead(status, respHeaders);
+          }
+          if (!res.writableEnded) res.end(buf);
+        };
+        proxyRes.on('data', onData);
+        proxyRes.on('end', onEnd);
         proxyRes.on('error', () => {
           if (!res.writableEnded) res.end();
         });
         return;
       }
 
+      proxyRes.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
       res.writeHead(status, respHeaders);
       proxyRes.pipe(res);
     },
   );
+
+  req.on('close', () => {
+    if (!res.writableEnded) proxyReq.destroy();
+  });
 
   proxyReq.on('timeout', () => {
     proxyReq.destroy(new Error('连接本机服务超时（15 秒）'));

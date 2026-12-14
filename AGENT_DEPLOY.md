@@ -1,7 +1,7 @@
 # AGENT_DEPLOY.md — AI Agent 自动化部署执行规程
 
 > 本文件专为 **AI Coding Agent**（Antigravity、Claude Code、Codex、Gemini CLI、Cursor 等）编写。  
-> 当用户要求你部署 **Antigravity AW（AnyWhere）** 时，请严格按下列 Phase 0 → Phase 5 顺序执行并做确定性验证，不要跳过验收步骤。
+> 当用户要求你部署 **Antigravity AW（AnyWhere）** 时，请严格按下列 Phase 0 → Phase 4 顺序执行并做确定性验证，不要跳过验收步骤。
 
 ---
 
@@ -10,10 +10,11 @@
 - **目标**：在当前宿主机（macOS 或 Linux）上拉取、初始化、启动并验收 `Antigravity-AW`（Antigravity AnyWhere）工作台服务。
 - **零 npm 依赖**：绝对**不需要**运行 `npm install`（本项目无任何外部 npm 依赖）。
 - **硬性安全红线**：
-  1. 绝不向任何 Git 仓库提交 `~/.config/antigravity-lan/` 下的文件或用户访问口令。
+  1. 绝不向任何 Git 仓库提交 `~/.config/antigravity-lan/`、`~/.config/aw-shared/` 下的文件或用户访问口令。
   2. 若宿主机已存在 `~/.config/antigravity-lan/config.json`，**严禁覆盖用户原有口令**（除非用户明确要求重置）。
   3. 严禁自动配置公网无鉴权端口转发（仅监听局域网 / Tailscale 内网）。
   4. 必须使用非交互命令（`--yes` 或环境变量），**严禁**卡在 `read -p` 交互提示中。
+- **跨 AW 协作说明**：若宿主机同时部署了 Codex AW，两套工作台会自动通过中性目录 `~/.config/aw-shared/` 同步工作区书签、Bark 配置与原子交接包（Cross-AW Handoff，24 小时 TTL）。
 
 ---
 
@@ -102,11 +103,14 @@ sleep 1.5
 
 ## Phase 3：确定性健康验收（必须全部通过方可宣称完成）
 
-运行内置体检命令并验证 HTTP 健康接口：
+运行内置体检命令、核心单测并验证 HTTP 健康接口：
 
 ```bash
 "$HOME/bin/agy-lan" doctor
+node --test "$INSTALL_DIR/tests/core.test.mjs"
 ```
+
+> 若 `doctor` 提示配置权限偏宽、Hook 缺失或守护进程 PATH 过旧（如 `nvm` 升级后），可直接执行 `"$HOME/bin/agy-lan" doctor --fix` 一键自愈并重启。
 
 同时做一次严格接口探活：
 
@@ -118,8 +122,9 @@ curl -fsSI "http://127.0.0.1:${PORT}/" | head -n 5
 
 **放行标准**：
 1. `agy-lan doctor` 退出码为 `0`；
-2. `/api/health` 返回 JSON 且包含 `"ok":true` 与具体 `"version"`；
-3. 根路径 `/` 返回 `HTTP/1.1 200 OK`。
+2. `node --test tests/core.test.mjs` 全部通过；
+3. `/api/health` 返回 JSON 且包含 `"ok":true` 与具体 `"version"`；
+4. 根路径 `/` 返回 `HTTP/1.1 200 OK`。
 
 若任意一项失败，立即读取日志定位原因并修复：
 

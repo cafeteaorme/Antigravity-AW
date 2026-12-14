@@ -158,6 +158,8 @@ export class AcpManager extends EventEmitter {
     // Active/loaded sessions in memory
     // sessionId -> { id, cwd, title, status, modeId, modelId, configOptions, models, modes, commands, usage, items[], updatedAt, activePromptId }
     this.sessions = new Map();
+    // Deduplicate concurrent session/load calls for the same sessionId
+    this.loadingSessions = new Map(); // sessionId -> Promise
     // Pending permission requests: reqKey -> { reqKey, rpcId, sessionId, toolCall, options, createdAt }
     this.pendingPermissions = new Map();
     // Active ephemeral /btw side-question runs
@@ -274,6 +276,46 @@ export class AcpManager extends EventEmitter {
     return this.initializing;
   }
 
+  _cleanupProc(proc, reason = 'exited') {
+    if (this.proc !== proc) return;
+    this.ready = false;
+    this.proc = null;
+    for (const [, p] of this.pendingRpc) {
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(new Error(`agy acp ${reason}`));
+    }
+    this.pendingRpc.clear();
+    // Mark running sessions as idle with error notice
+    for (const sess of this.sessions.values()) {
+      if (sess.status !== 'idle') {
+        sess.status = 'idle';
+        this._pushItem(sess, {
+          id: `sys_${Date.now()}`,
+          type: 'system',
+          text: `ACP 进程已退出 (${reason})，发送新消息时将自动拉起恢复。`,
+          ts: Date.now(),
+        });
+        this.emit('event', { type: 'session_state', sessionId: sess.id, status: 'idle' });
+      }
+    }
+    this.pendingPermissions.clear();
+  }
+
+  shutdown() {
+    const proc = this.proc;
+    this.ready = false;
+    this.proc = null;
+    for (const [, p] of this.pendingRpc) {
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(new Error('ACP 进程正在关闭'));
+    }
+    this.pendingRpc.clear();
+    this.pendingPermissions.clear();
+    if (proc && !proc.killed) {
+      try { proc.kill('SIGTERM'); } catch {}
+    }
+  }
+
   async _startInternal() {
     const agyBin = resolveAgyBin();
     const proc = spawn(agyBin, ['acp'], {
@@ -284,7 +326,18 @@ export class AcpManager extends EventEmitter {
     this.stdoutBuf = '';
     this.ready = false;
 
+    proc.stdin.on('error', () => {
+      // Prevent EPIPE unhandled error crashes if child exits while writing
+    });
+
+    proc.on('error', (err) => {
+      if (this.proc !== proc) return;
+      this.emit('log', { level: 'error', text: `ACP spawn error: ${err?.message || err}` });
+      this._cleanupProc(proc, `spawn error: ${err?.message || err}`);
+    });
+
     proc.stdout.on('data', (chunk) => {
+      if (this.proc !== proc) return;
       this.stdoutBuf += chunk.toString('utf8');
       const lines = this.stdoutBuf.split('\n');
       this.stdoutBuf = lines.pop() ?? '';
@@ -295,6 +348,7 @@ export class AcpManager extends EventEmitter {
     });
 
     proc.stderr.on('data', (chunk) => {
+      if (this.proc !== proc) return;
       const text = chunk.toString('utf8').trim();
       if (text) {
         this.emit('log', { level: 'stderr', text: text.slice(0, 500) });
@@ -302,37 +356,31 @@ export class AcpManager extends EventEmitter {
     });
 
     proc.on('exit', (code, signal) => {
-      this.ready = false;
-      this.proc = null;
-      for (const [, p] of this.pendingRpc) {
-        clearTimeout(p.timer);
-        p.reject(new Error(`agy acp exited (${code ?? signal})`));
-      }
-      this.pendingRpc.clear();
-      // Mark running sessions as idle with error notice
-      for (const sess of this.sessions.values()) {
-        if (sess.status !== 'idle') {
-          sess.status = 'idle';
-          this._pushItem(sess, {
-            id: `sys_${Date.now()}`,
-            type: 'system',
-            text: `ACP 进程已退出 (${code ?? signal})，发送新消息时将自动拉起恢复。`,
-            ts: Date.now(),
-          });
-          this.emit('event', { type: 'session_state', sessionId: sess.id, status: 'idle' });
-        }
-      }
-      this.pendingPermissions.clear();
+      if (this.proc !== proc) return;
+      this._cleanupProc(proc, `exited (${code ?? signal})`);
     });
 
-    const initRes = await this._rpc('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {},
-    }, 15000);
-
-    this.agentInfo = initRes.agentInfo || { name: 'Antigravity ACP', version: '' };
-    this.agentCapabilities = initRes.agentCapabilities || {};
-    this.ready = true;
+    try {
+      const initRes = await this._rpc('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: {},
+      }, 15000);
+      if (this.proc !== proc) {
+        throw new Error('ACP 进程在初始化完成前已变更');
+      }
+      this.agentInfo = initRes.agentInfo || { name: 'Antigravity ACP', version: '' };
+      this.agentCapabilities = initRes.agentCapabilities || {};
+      this.ready = true;
+    } catch (err) {
+      if (this.proc === proc) {
+        this.ready = false;
+        this.proc = null;
+      }
+      try {
+        if (!proc.killed) proc.kill('SIGKILL');
+      } catch {}
+      throw err;
+    }
   }
 
   _sendRaw(obj) {
@@ -409,6 +457,24 @@ export class AcpManager extends EventEmitter {
     }
   }
 
+  _evictIdleSessions(maxSessions = 30) {
+    if (this.sessions.size <= maxSessions) return;
+    const idleList = [];
+    for (const [sid, sess] of this.sessions.entries()) {
+      if (sess.status === 'running' || sess.status === 'awaiting_permission') continue;
+      const hasPendingPerm = [...this.pendingPermissions.values()].some((p) => p.sessionId === sid);
+      if (hasPendingPerm) continue;
+      idleList.push({ sid, ts: Date.parse(sess.updatedAt || '') || 0 });
+    }
+    idleList.sort((a, b) => a.ts - b.ts);
+    let toRemove = this.sessions.size - maxSessions;
+    for (const item of idleList) {
+      if (toRemove <= 0) break;
+      this.sessions.delete(item.sid);
+      toRemove -= 1;
+    }
+  }
+
   _getOrCreateSessionRecord(sessionId, meta = {}) {
     let sess = this.sessions.get(sessionId);
     if (!sess) {
@@ -433,8 +499,10 @@ export class AcpManager extends EventEmitter {
         items: [],
         updatedAt: new Date().toISOString(),
         _replaying: false,
+        _turnSeq: 0,
       };
       this.sessions.set(sessionId, sess);
+      this._evictIdleSessions(30);
     }
     return sess;
   }
@@ -793,11 +861,27 @@ export class AcpManager extends EventEmitter {
       { optionId: 'deny', name: '拒绝', kind: 'reject_once' },
     ];
 
-    // Ephemeral /btw sessions run in read-only plan mode; auto-allow read calls or cancel unsafe calls cleanly
+    // Ephemeral /btw sessions run in read-only mode: ONLY auto-allow explicitly read-only tools; reject/cancel mutating tools!
     if (this.ephemeralBtwMap.has(sessionId)) {
-      const allowOpt = options.find((o) => /allow/i.test(o.kind || o.optionId)) || options[0];
-      if (allowOpt) {
-        this._sendRaw({ id: rpcId, result: { outcome: { outcome: 'selected', optionId: allowOpt.optionId } } });
+      const tc = params.toolCall || {};
+      const toolName = String(tc.name || tc.title || '').toLowerCase();
+      const toolKind = String(tc.kind || '').toLowerCase();
+      const isReadOnlyTool = toolKind === 'read'
+        || toolKind === 'search'
+        || /(?:^|[_:/.-])(read_file|read|view|find|find_by_name|grep|grep_search|list|list_dir|search|glob|ls|cat|head|tail|stat|inspect|outline)(?:$|[_:/.-])/.test(toolName);
+      const isMutatingTool = /(write|edit|delete|remove|rm|mv|cp|run_command|command|shell|bash|exec|terminal|patch|create|modify|apply|commit|push)/.test(toolName)
+        || toolKind === 'write'
+        || toolKind === 'execute';
+      if (isReadOnlyTool && !isMutatingTool) {
+        const allowOpt = options.find((o) => /allow/i.test(o.kind || o.optionId)) || options[0];
+        if (allowOpt) {
+          this._sendRaw({ id: rpcId, result: { outcome: { outcome: 'selected', optionId: allowOpt.optionId } } });
+          return;
+        }
+      }
+      const rejectOpt = options.find((o) => /reject|deny/i.test(o.kind || o.optionId));
+      if (rejectOpt) {
+        this._sendRaw({ id: rpcId, result: { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } } });
       } else {
         this._sendRaw({ id: rpcId, result: { outcome: { outcome: 'cancelled' } } });
       }
@@ -1050,51 +1134,70 @@ export class AcpManager extends EventEmitter {
     if (existing) {
       return this.serializeSession(existing);
     }
-
-    // Find cwd & saved title from session/list
-    let targetCwd = cwdHint ? safeDecodeUri(cwdHint) : '';
-    let savedTitle = '';
-    try {
-      const saved = await this.listSavedSessions();
-      const hit = saved.find((s) => s.sessionId === sessionId);
-      if (!targetCwd) targetCwd = hit?.cwd || '';
-      if (hit?.title && !isGenericPlaceholderTitle(hit.title)) savedTitle = hit.title;
-    } catch {}
-    if (!targetCwd) targetCwd = getConfig().defaultCwd || HOME;
-    if (!fs.existsSync(targetCwd)) {
-      targetCwd = HOME;
+    if (this.loadingSessions.has(sessionId)) {
+      return this.loadingSessions.get(sessionId);
     }
 
-    const sess = this._getOrCreateSessionRecord(sessionId, {
-      cwd: targetCwd,
-      title: savedTitle || '新对话',
-      titleIsProvisional: !savedTitle,
-    });
-    sess._replaying = true;
-    sess.items = [];
-    try {
-      const res = await this._rpc('session/load', {
-        sessionId,
+    const loadPromise = (async () => {
+      // Find cwd & saved title from session/list
+      let targetCwd = cwdHint ? safeDecodeUri(cwdHint) : '';
+      let savedTitle = '';
+      try {
+        const saved = await this.listSavedSessions();
+        const hit = saved.find((s) => s.sessionId === sessionId);
+        if (!targetCwd) targetCwd = hit?.cwd || '';
+        if (hit?.title && !isGenericPlaceholderTitle(hit.title)) savedTitle = hit.title;
+      } catch {}
+      if (!targetCwd) targetCwd = getConfig().defaultCwd || HOME;
+      if (!fs.existsSync(targetCwd)) {
+        targetCwd = HOME;
+      }
+
+      const sess = this._getOrCreateSessionRecord(sessionId, {
         cwd: targetCwd,
-        mcpServers: [],
-      }, 30000);
-      if (res?.models) sess.models = res.models;
-      if (res?.modes) {
-        sess.modes = res.modes;
-        if (res.modes.currentModeId) sess.modeId = res.modes.currentModeId;
+        title: savedTitle || '新对话',
+        titleIsProvisional: !savedTitle,
+      });
+      sess._replaying = true;
+      sess.items = [];
+      let loadFailed = false;
+      try {
+        const res = await this._rpc('session/load', {
+          sessionId,
+          cwd: targetCwd,
+          mcpServers: [],
+        }, 30000);
+        if (res?.models) sess.models = res.models;
+        if (res?.modes) {
+          sess.modes = res.modes;
+          if (res.modes.currentModeId) sess.modeId = res.modes.currentModeId;
+        }
+        if (res?.configOptions) {
+          sess.configOptions = res.configOptions;
+          this._rememberConfigOptions(res.configOptions, res?.models || null);
+        }
+      } catch (err) {
+        loadFailed = true;
+        if (sess.items.length === 0) {
+          this.sessions.delete(sessionId);
+        }
+        throw err;
+      } finally {
+        sess._replaying = false;
+        if (!loadFailed) {
+          this._closeStreamingTail(sess);
+          this._reconcileSessionQuestions(sess);
+          this._hydrateReplayTimestamps(sess);
+        }
       }
-      if (res?.configOptions) {
-        sess.configOptions = res.configOptions;
-        this._rememberConfigOptions(res.configOptions, res?.models || null);
-      }
-    } finally {
-      sess._replaying = false;
-      this._closeStreamingTail(sess);
-      this._reconcileSessionQuestions(sess);
-      this._hydrateReplayTimestamps(sess);
-    }
 
-    return this.serializeSession(sess);
+      return this.serializeSession(sess);
+    })().finally(() => {
+      this.loadingSessions.delete(sessionId);
+    });
+
+    this.loadingSessions.set(sessionId, loadPromise);
+    return loadPromise;
   }
 
   _hydrateReplayTimestamps(sess) {
@@ -1276,6 +1379,8 @@ export class AcpManager extends EventEmitter {
     }
 
     sess.status = 'running';
+    sess._turnSeq = (sess._turnSeq || 0) + 1;
+    const myTurnSeq = sess._turnSeq;
     this.emit('event', { type: 'user_message', sessionId, item: userItem, title: sess.title });
     this.emit('event', { type: 'session_state', sessionId, status: 'running', attentionState: 'running' });
 
@@ -1283,6 +1388,7 @@ export class AcpManager extends EventEmitter {
     // Run asynchronously so HTTP POST returns immediately while SSE streams updates
     this._rpc('session/prompt', { sessionId, prompt: promptBlocks }, 0)
       .then((result) => {
+        if (sess._turnSeq !== myTurnSeq) return;
         this._closeStreamingTail(sess);
         this._reconcileSessionQuestions(sess);
         sess.status = 'idle';
@@ -1346,6 +1452,7 @@ export class AcpManager extends EventEmitter {
         }
       })
       .catch((err) => {
+        if (sess._turnSeq !== myTurnSeq) return;
         this._closeStreamingTail(sess);
         sess.status = 'idle';
         const errItem = this._pushItem(sess, {
@@ -1436,7 +1543,15 @@ export class AcpManager extends EventEmitter {
 
   getBtwThreadWithLive(targetKind, targetId) {
     const persisted = loadBtwThread(targetKind, targetId);
-    const byId = new Map(persisted.map((e) => [e.btwId, { ...e }]));
+    const byId = new Map(
+      persisted.map((e) => {
+        const copy = { ...e };
+        if (copy.status === 'running' && !this.btwRuns.has(copy.btwId)) {
+          copy.status = 'interrupted';
+        }
+        return [copy.btwId, copy];
+      }),
+    );
     for (const run of this.btwRuns.values()) {
       if (run.targetKind !== targetKind || run.targetId !== targetId) continue;
       const prev = byId.get(run.btwId) || {};
@@ -1483,6 +1598,7 @@ export class AcpManager extends EventEmitter {
       text: '',
       thought: '',
       status: 'running',
+      cancelled: false,
       error: '',
       elapsedSec: 0,
       startedAt,
@@ -1517,6 +1633,10 @@ export class AcpManager extends EventEmitter {
         this.ephemeralBtwMap.set(ephemeralId, btwId);
         recordBtwSessionId(ephemeralId);
 
+        if (run.cancelled) {
+          throw new Error('旁路提问已取消');
+        }
+
         // Read-only plan mode for safety
         await this._rpc('session/set_mode', { sessionId: ephemeralId, modeId: 'plan' }, 10000).catch(() => {});
 
@@ -1527,6 +1647,10 @@ export class AcpManager extends EventEmitter {
         const desiredThought = thoughtLevel || '';
         if (desiredThought && !/orchestrator/i.test(desiredModel)) {
           await this._rpc('session/set_config_option', { sessionId: ephemeralId, configId: 'thought_level', value: desiredThought }, 10000).catch(() => {});
+        }
+
+        if (run.cancelled) {
+          throw new Error('旁路提问已取消');
         }
 
         const promptBody = [
@@ -1542,7 +1666,7 @@ export class AcpManager extends EventEmitter {
           prompt: [{ type: 'text', text: promptBody }],
         }, 0);
 
-        run.status = 'done';
+        run.status = run.cancelled ? 'interrupted' : 'done';
         const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
         run.elapsedSec = elapsedSec;
         upsertBtwThreadEntry(targetKind, targetId, {
@@ -1551,7 +1675,7 @@ export class AcpManager extends EventEmitter {
           targetId,
           question: q,
           text: run.text,
-          status: 'done',
+          status: run.status,
           elapsedSec,
           ts: startedAt,
           completedAt: Date.now(),
@@ -1567,7 +1691,7 @@ export class AcpManager extends EventEmitter {
           ts: Date.now(),
         });
       } catch (err) {
-        run.status = 'error';
+        run.status = run.cancelled ? 'interrupted' : 'error';
         run.error = err?.message || '旁路提问失败';
         upsertBtwThreadEntry(targetKind, targetId, {
           btwId,
@@ -1575,7 +1699,7 @@ export class AcpManager extends EventEmitter {
           targetId,
           question: q,
           text: run.text,
-          status: 'error',
+          status: run.status,
           error: run.error,
           ts: startedAt,
         });
@@ -1603,9 +1727,12 @@ export class AcpManager extends EventEmitter {
 
   async cancelBtw(btwId) {
     const run = this.btwRuns.get(btwId);
-    if (!run || !run.ephemeralSessionId) return { ok: true };
-    if (this.ready) {
-      this._notify('session/cancel', { sessionId: run.ephemeralSessionId });
+    if (!run) return { ok: true };
+    run.cancelled = true;
+    if (run.ephemeralSessionId && this.ready) {
+      try {
+        this._notify('session/cancel', { sessionId: run.ephemeralSessionId });
+      } catch {}
     }
     return { ok: true };
   }

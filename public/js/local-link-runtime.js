@@ -259,15 +259,18 @@ function fmtBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const MAX_HIGHLIGHT_LINES = 2000;
+
 function buildNumberedCodeHtml(content, ext, lineStart = 0, lineEnd = 0) {
   const lang = String(ext || '').replace(/^\./, '') || 'text';
   const lines = String(content || '').split(/\r?\n/);
+  const useHighlight = lines.length <= MAX_HIGHLIGHT_LINES;
   const s = Number(lineStart || 0);
   const e = Number(lineEnd || s || 0);
   const rows = lines.map((line, idx) => {
     const ln = idx + 1;
     const isHit = s > 0 && ln >= s && ln <= e;
-    const codeHtml = highlightCode(line, lang);
+    const codeHtml = useHighlight ? highlightCode(line, lang) : escapeHtml(line);
     return `<div class="fp-code-line${isHit ? ' is-highlighted' : ''}" data-line="${ln}"><span class="fp-ln">${ln}</span><span class="fp-lc">${codeHtml || ' '}</span></div>`;
   }).join('');
   return `<div class="fp-code-view" role="region" aria-label="代码内容">${rows}</div>`;
@@ -374,11 +377,11 @@ function openTextPreviewModal(meta, { lineStart = 0, lineEnd = 0 } = {}) {
   const isMd = meta.kind === 'markdown';
   let viewMode = isMd && !(lineStart > 0) ? 'rendered' : 'source';
   const lineSuffix = lineStart > 0 ? ` · L${lineStart}${lineEnd && lineEnd !== lineStart ? `-${lineEnd}` : ''}` : '';
-  const toggleBtn = isMd
-    ? `<button type="button" class="btn btn-ghost btn-xs" data-fp-action="toggle-md">${ico('terminal', 'ico-xs')}<span>${viewMode === 'rendered' ? '查看源码' : '排版预览'}</span></button>`
-    : '';
 
   const renderBody = () => {
+    const toggleBtn = isMd
+      ? `<button type="button" class="btn btn-ghost btn-xs" data-fp-action="toggle-md">${ico('terminal', 'ico-xs')}<span>${viewMode === 'rendered' ? '查看源码' : '排版预览'}</span></button>`
+      : '';
     const contentHtml = viewMode === 'rendered'
       ? `<div class="fp-md-body md">${renderMarkdown(meta.content || '')}</div>`
       : buildNumberedCodeHtml(meta.content || '', meta.ext, lineStart, lineEnd);
@@ -520,7 +523,8 @@ export function renderNetworkSettingsSectionHtml() {
 export function bindNetworkSettingsSection(rootEl) {
   if (!rootEl) return;
   const card = rootEl.querySelector('#awNetworkStatusCard');
-  if (!card) return;
+  if (!card || card.dataset.netBound === '1') return;
+  card.dataset.netBound = '1';
   card.querySelector('[data-net-action="retest"]')?.addEventListener('click', async () => {
     runtime.sfxTapFn?.();
     await refreshNetworkContext({ force: true });
@@ -604,8 +608,8 @@ export function initLocalLinkRuntime(opts = {}) {
         return;
       }
 
-      // Also catch any plain anchor inside .md pointing to localhost / 127.0.0.1 / host LAN IP
-      const anyMdLink = e.target.closest?.('.md a[href]');
+      // Also catch any plain anchor inside .md or .md-body pointing to localhost / 127.0.0.1 / host LAN IP
+      const anyMdLink = e.target.closest?.('.md a[href], .md-body a[href]');
       if (anyMdLink) {
         const href = anyMdLink.getAttribute('href') || '';
         if (/^https?:\/\//i.test(href) && isHostLocalServiceUrl(href)) {

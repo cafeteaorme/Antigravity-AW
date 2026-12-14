@@ -2,9 +2,15 @@ import { getConfig, getNetworkAddresses } from './config.mjs';
 
 const PLACEHOLDER_SEGMENTS = new Set(['title', 'body', 'subtitle', 'content', '这里改成你自己的推送内容', '推送内容']);
 
-export function buildConvDeepLink(convId) {
-  const id = String(convId || '').trim();
-  if (!id) return '';
+function safeDecodeSegment(seg) {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return String(seg || '');
+  }
+}
+
+export function resolvePublicBaseUrl() {
   const cfg = getConfig();
   let base = String(cfg.publicBaseUrl || process.env.AGY_LAN_PUBLIC_URL || '').trim();
   if (!base) {
@@ -12,7 +18,14 @@ export function buildConvDeepLink(convId) {
     const addrs = getNetworkAddresses(port);
     base = addrs.tailscale?.[0]?.url || addrs.lan?.[0]?.url || '';
   }
-  if (!/^https?:\/\//i.test(base)) return '';
+  return /^https?:\/\//i.test(base) ? base : '';
+}
+
+export function buildConvDeepLink(convId) {
+  const id = String(convId || '').trim();
+  if (!id) return '';
+  const base = resolvePublicBaseUrl();
+  if (!base) return '';
   try {
     const u = new URL(base);
     u.searchParams.set('conv', id);
@@ -55,12 +68,14 @@ export function normalizeBarkEndpoint(rawUrl) {
   }
 
   // Case B: Standard https://api.day.app/<DEVICE_KEY>[/title/body?...]
-  // Strip any trailing placeholder path segments (/title/body) so URL path never overrides JSON payload!
+  // Strip ONLY trailing placeholder path segments (/title/body) so self-hosted subpaths like
+  // https://nas.example.com/bark/<DEVICE_KEY> are preserved verbatim!
   if (segs.length >= 1) {
-    const deviceKey = decodeURIComponent(segs[0]);
-    const rest = segs.slice(1).map((s) => decodeURIComponent(s).toLowerCase());
+    const decodedSegs = segs.map((s) => safeDecodeSegment(s));
+    const deviceKey = decodedSegs[0];
+    const rest = decodedSegs.slice(1).map((s) => s.toLowerCase());
     const looksLikeStandardKeyUrl = segs.length === 1
-      || segs.length <= 4 && rest.every((s) => PLACEHOLDER_SEGMENTS.has(s) || segs.length >= 2);
+      || (segs.length <= 4 && rest.every((s) => PLACEHOLDER_SEGMENTS.has(s)));
     if (looksLikeStandardKeyUrl) {
       return {
         endpoint: `${parsed.origin}/${encodeURIComponent(deviceKey)}`,
@@ -69,6 +84,17 @@ export function normalizeBarkEndpoint(rawUrl) {
         isPushApi: false,
       };
     }
+    // Strip trailing placeholder segments on subpath self-hosted URLs (e.g. /bark/<key>/title/body)
+    const kept = [...segs];
+    while (kept.length > 1 && PLACEHOLDER_SEGMENTS.has(safeDecodeSegment(kept[kept.length - 1]).toLowerCase())) {
+      kept.pop();
+    }
+    return {
+      endpoint: `${parsed.origin}/${kept.join('/')}`,
+      deviceKey: safeDecodeSegment(kept[kept.length - 1] || ''),
+      extraParams,
+      isPushApi: false,
+    };
   }
 
   return {
@@ -131,6 +157,7 @@ export async function sendBark({ title, body, group = 'Antigravity AW', url = ''
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(6000),
     });
+    await res.body?.cancel().catch(() => {});
     return { sent: res.ok, status: res.status };
   } catch (err) {
     return { sent: false, error: err?.message || String(err) };
@@ -147,6 +174,7 @@ export async function testBark(customUrl, sound = 'bell') {
     body: 'Bark 推送测试成功！任务完成、等待选择或审批时将推送真实标题与回复摘要。',
     group: 'Antigravity AW',
     sound,
+    url: resolvePublicBaseUrl(),
     extraParams: target.extraParams,
     deviceKey: target.deviceKey,
     isPushApi: target.isPushApi,
@@ -157,6 +185,7 @@ export async function testBark(customUrl, sound = 'bell') {
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(8000),
   });
+  await res.body?.cancel().catch(() => {});
   if (!res.ok) {
     throw new Error(`Bark 返回 HTTP ${res.status}`);
   }

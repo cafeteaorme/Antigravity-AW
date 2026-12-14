@@ -23,8 +23,52 @@ CONFIG_DIR="${AGY_LAN_CONFIG_DIR:-$HOME/.config/antigravity-lan}"
 LOG_DIR="${CONFIG_DIR}/logs"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 NODE_BIN="$(command -v node || echo /opt/homebrew/bin/node)"
+NODE_DIR="$(dirname "$NODE_BIN")"
 
 mkdir -p "$LOG_DIR"
+
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//\'/&apos;}"
+  printf '%s' "$s"
+}
+
+systemd_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+
+build_daemon_path() {
+  local -a candidates=("$NODE_DIR" "${HOME}/.local/bin" "${HOME}/bin")
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    candidates+=("/opt/homebrew/bin")
+  fi
+  candidates+=("/usr/local/bin" "/usr/bin" "/bin")
+  local result=""
+  local entry
+  for entry in "${candidates[@]}"; do
+    [[ -z "$entry" ]] && continue
+    if [[ ":${result}:" != *":${entry}:"* ]]; then
+      result="${result:+${result}:}${entry}"
+    fi
+  done
+  printf '%s' "$result"
+}
+
+get_file_mode() {
+  local target="$1"
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    stat -f %Lp "$target" 2>/dev/null || echo ""
+  else
+    stat -c %a "$target" 2>/dev/null || echo ""
+  fi
+}
 
 get_port() {
   "$NODE_BIN" -e '
@@ -37,8 +81,9 @@ get_port() {
 }
 
 write_plist() {
-  local port
+  local port daemon_path
   port="$(get_port)"
+  daemon_path="$(build_daemon_path)"
   mkdir -p "$HOME/Library/LaunchAgents"
   cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -46,37 +91,40 @@ write_plist() {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${PLIST_LABEL}</string>
+  <string>$(xml_escape "${PLIST_LABEL}")</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${NODE_BIN}</string>
-    <string>${PROJECT_DIR}/server/index.mjs</string>
+    <string>$(xml_escape "${NODE_BIN}")</string>
+    <string>$(xml_escape "${PROJECT_DIR}/server/index.mjs")</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>${PROJECT_DIR}</string>
+  <string>$(xml_escape "${PROJECT_DIR}")</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>${HOME}/.local/bin:${HOME}/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <string>$(xml_escape "${daemon_path}")</string>
     <key>AGY_LAN_PORT</key>
-    <string>${port}</string>
+    <string>$(xml_escape "${port}")</string>
+    <key>AGY_LAN_CONFIG_DIR</key>
+    <string>$(xml_escape "${CONFIG_DIR}")</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${LOG_DIR}/stdout.log</string>
+  <string>$(xml_escape "${LOG_DIR}/stdout.log")</string>
   <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/stderr.log</string>
+  <string>$(xml_escape "${LOG_DIR}/stderr.log")</string>
 </dict>
 </plist>
 EOF
 }
 
 write_systemd_unit() {
-  local port
+  local port daemon_path
   port="$(get_port)"
+  daemon_path="$(build_daemon_path)"
   mkdir -p "$(dirname "$SYSTEMD_UNIT_PATH")"
   cat > "$SYSTEMD_UNIT_PATH" <<EOF
 [Unit]
@@ -86,10 +134,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${PROJECT_DIR}
-Environment=PATH=${HOME}/.local/bin:${HOME}/bin:/usr/local/bin:/usr/bin:/bin
-Environment=AGY_LAN_PORT=${port}
-ExecStart=${NODE_BIN} ${PROJECT_DIR}/server/index.mjs
+WorkingDirectory="$(systemd_escape "${PROJECT_DIR}")"
+Environment="PATH=$(systemd_escape "${daemon_path}")"
+Environment="AGY_LAN_PORT=$(systemd_escape "${port}")"
+Environment="AGY_LAN_CONFIG_DIR=$(systemd_escape "${CONFIG_DIR}")"
+ExecStart="$(systemd_escape "${NODE_BIN}")" "$(systemd_escape "${PROJECT_DIR}/server/index.mjs")"
 Restart=always
 RestartSec=3
 StandardOutput=append:${LOG_DIR}/stdout.log
@@ -103,17 +152,19 @@ EOF
 print_urls_and_qr() {
   local port
   port="$(get_port)"
-  "$NODE_BIN" --input-type=module -e "
-    import { getNetworkAddresses } from '${PROJECT_DIR}/server/config.mjs';
-    const addrs = getNetworkAddresses(${port});
-    console.log('=== 访问地址 ===');
-    console.log('本机访问   : ' + addrs.localhost);
-    for (const l of addrs.lan) console.log('局域网 Wi-Fi (' + l.iface + '): ' + l.url);
-    for (const t of addrs.tailscale) console.log('Tailscale    (' + t.iface + '): ' + t.url);
+  PROJECT_DIR="$PROJECT_DIR" TARGET_PORT="$port" "$NODE_BIN" --input-type=module -e '
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    const { getNetworkAddresses } = await import(pathToFileURL(path.join(process.env.PROJECT_DIR, "server/config.mjs")).href);
+    const addrs = getNetworkAddresses(Number(process.env.TARGET_PORT) || 8787);
+    console.log("=== 访问地址 ===");
+    console.log("本机访问   : " + addrs.localhost);
+    for (const l of addrs.lan) console.log("局域网 Wi-Fi (" + l.iface + "): " + l.url);
+    for (const t of addrs.tailscale) console.log("Tailscale    (" + t.iface + "): " + t.url);
     const primary = (addrs.lan[0] || addrs.tailscale[0])?.url || addrs.localhost;
-    console.log('');
-    console.log('PRIMARY_URL=' + primary);
-  " | while IFS= read -r line; do
+    console.log("");
+    console.log("PRIMARY_URL=" + primary);
+  ' | while IFS= read -r line; do
     if [[ "$line" == PRIMARY_URL=* ]]; then
       local url="${line#PRIMARY_URL=}"
       if command -v qrencode >/dev/null 2>&1; then
@@ -121,7 +172,7 @@ print_urls_and_qr() {
         qrencode -t ANSIUTF8 "$url"
       elif python3 -c "import qrcode" >/dev/null 2>&1; then
         echo "扫码直连 ($url)："
-        python3 -c "import qrcode; qr = qrcode.QRCode(border=1); qr.add_data('$url'); qr.print_ascii(invert=True)"
+        python3 -c "import sys, qrcode; qr = qrcode.QRCode(border=1); qr.add_data(sys.argv[1]); qr.print_ascii(invert=True)" "$url"
       else
         echo "在 iPhone / iPad Safari 输入上方地址，点「分享 → 添加到主屏幕」即可获独立 PWA App。"
       fi
@@ -131,8 +182,29 @@ print_urls_and_qr() {
   done
 }
 
+wait_for_health() {
+  local port="$1"
+  local attempts=12
+  local i
+  for ((i = 1; i <= attempts; i++)); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
 install_hook() {
-  local hook_cmd="${PROJECT_DIR}/scripts/desktop-hook-register.sh --silent"
+  local script_path="${PROJECT_DIR}/scripts/desktop-hook-register.sh"
+  local escaped_script="${script_path//\\/\\\\}"
+  escaped_script="${escaped_script//\"/\\\"}"
+  local hook_cmd="\"${escaped_script}\" --silent"
+  if [[ "$CONFIG_DIR" != "$HOME/.config/antigravity-lan" ]]; then
+    local escaped_cfg="${CONFIG_DIR//\\/\\\\}"
+    escaped_cfg="${escaped_cfg//\"/\\\"}"
+    hook_cmd="AGY_LAN_CONFIG_DIR=\"${escaped_cfg}\" ${hook_cmd}"
+  fi
   "$NODE_BIN" -e '
     const fs = require("fs");
     const path = require("path");
@@ -151,11 +223,65 @@ install_hook() {
   ' "$hook_cmd"
 }
 
+check_tailscale_status() {
+  local ts_bin=""
+  if command -v tailscale >/dev/null 2>&1; then
+    ts_bin="$(command -v tailscale)"
+  elif [[ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]]; then
+    ts_bin="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+  fi
+  if [[ -z "$ts_bin" ]]; then
+    echo "○ Tailscale: 未安装（局域网可用；如需外出直连建议安装 Tailscale）"
+    return 0
+  fi
+  local ts_ip=""
+  ts_ip="$("$ts_bin" ip -4 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$ts_ip" ]]; then
+    echo "✓ Tailscale: 已在线 (${ts_ip})"
+  else
+    echo "! Tailscale: 已安装但未登录/未连接（执行 tailscale up 可开启外出直连）"
+  fi
+}
+
+restart_daemon_service() {
+  local port="$1"
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    write_plist
+    launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
+    sleep 0.5
+    launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
+    wait_for_health "$port"
+    return $?
+  elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    write_systemd_unit
+    systemctl --user daemon-reload
+    systemctl --user enable --now "$SYSTEMD_UNIT_NAME" >/dev/null 2>&1 || true
+    systemctl --user restart "$SYSTEMD_UNIT_NAME"
+    wait_for_health "$port"
+    return $?
+  fi
+  return 1
+}
+
 run_doctor() {
+  local fix_mode=0
+  if [[ "${1:-}" == "--fix" ]]; then
+    fix_mode=1
+  elif [[ -n "${1:-}" ]]; then
+    echo "用法: agy-lan doctor [--fix]" >&2
+    exit 1
+  fi
+
   local port
   port="$(get_port)"
   local ok=1
-  echo "=== 环境与服务诊断 (doctor) ==="
+  local needs_restart=0
+
+  if [[ "$fix_mode" == "1" ]]; then
+    echo "=== Antigravity AW 环境诊断与自动修复 (doctor --fix) ==="
+  else
+    echo "=== Antigravity AW 环境与服务诊断 (doctor) ==="
+  fi
 
   # 1. Node.js >= 22.5 + node:sqlite
   if "$NODE_BIN" -e '
@@ -163,7 +289,7 @@ run_doctor() {
     if (maj < 22 || (maj === 22 && min < 5)) process.exit(1);
     require("node:sqlite");
   ' >/dev/null 2>&1; then
-    echo "✓ Node.js: $("$NODE_BIN" -v)（内置 node:sqlite 可用）"
+    echo "✓ Node.js: $("$NODE_BIN" -v)（${NODE_BIN}，内置 node:sqlite 可用）"
   else
     echo "✗ Node.js: 需 >= 22.5.0 且内置 node:sqlite（当前: $("$NODE_BIN" -v 2>/dev/null || echo 未安装)）"
     ok=0
@@ -182,9 +308,34 @@ run_doctor() {
     echo "! agy CLI: 未检测到（桌面镜像可用；内网新建/续聊与旁路提问需先安装并登录 agy）"
   fi
 
-  # 3. Config
+  # 3. Config JSON validity & permissions
   if [[ -f "$CONFIG_FILE" ]]; then
-    echo "✓ 配置文件: ${CONFIG_FILE}（port=${port}）"
+    if "$NODE_BIN" -e '
+      const fs = require("fs");
+      const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      if (!c || typeof c !== "object" || !c.pinHash || !c.pinSalt) process.exit(1);
+    ' "$CONFIG_FILE" >/dev/null 2>&1; then
+      echo "✓ 配置文件: ${CONFIG_FILE}（合法 JSON，口令哈希完整，port=${port}）"
+    else
+      echo "✗ 配置文件格式异常或缺少口令哈希: ${CONFIG_FILE}"
+      ok=0
+    fi
+
+    local cfg_mode
+    cfg_mode="$(get_file_mode "$CONFIG_FILE")"
+    if [[ "$cfg_mode" == "600" ]]; then
+      echo "✓ 配置权限: ${CONFIG_FILE} (0600)"
+    else
+      if [[ "$fix_mode" == "1" ]]; then
+        chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+        chmod 600 "$CONFIG_FILE"
+        [[ -f "${CONFIG_DIR}/bridge.token" ]] && chmod 600 "${CONFIG_DIR}/bridge.token" 2>/dev/null || true
+        [[ -f "${CONFIG_DIR}/auth-sessions.json" ]] && chmod 600 "${CONFIG_DIR}/auth-sessions.json" 2>/dev/null || true
+        echo "✓ 已自动修复配置权限: ${CONFIG_FILE} -> 0600"
+      else
+        echo "! 配置权限偏宽: ${CONFIG_FILE} (${cfg_mode:-unknown}，建议 0600，可运行 agy-lan doctor --fix 修复)"
+      fi
+    fi
   else
     echo "✗ 配置文件缺失: ${CONFIG_FILE}（请运行 ./scripts/install.sh）"
     ok=0
@@ -194,14 +345,66 @@ run_doctor() {
   if [[ -f "$HOME/.gemini/config/hooks.json" ]] && grep -q "antigravity-lan-bridge" "$HOME/.gemini/config/hooks.json" 2>/dev/null; then
     echo "✓ 桌面桥接 Hook: 已安装"
   else
-    echo "! 桌面桥接 Hook: 未安装（可执行 agy-lan install-hook）"
+    if [[ "$fix_mode" == "1" ]]; then
+      install_hook
+    else
+      echo "! 桌面桥接 Hook: 未安装（可执行 agy-lan install-hook 或 agy-lan doctor --fix）"
+    fi
   fi
 
-  # 5. Live health
+  # 5. Daemon unit PATH & config dir parity
+  local os_name
+  os_name="$(uname -s)"
+  if [[ "$os_name" == "Darwin" ]]; then
+    if [[ -f "$PLIST_PATH" ]] && grep -Fq "$NODE_DIR" "$PLIST_PATH" 2>/dev/null && grep -Fq "AGY_LAN_CONFIG_DIR" "$PLIST_PATH" 2>/dev/null; then
+      echo "✓ 守护配置 (launchd): ${PLIST_PATH}（PATH 含 ${NODE_DIR}）"
+    else
+      if [[ "$fix_mode" == "1" ]]; then
+        write_plist
+        needs_restart=1
+        echo "✓ 已重写 launchd 守护配置（刷新 PATH 与 AGY_LAN_CONFIG_DIR）: ${PLIST_PATH}"
+      else
+        echo "! 守护配置 (launchd): 缺失或未包含当前 Node PATH (${NODE_DIR}) / AGY_LAN_CONFIG_DIR（运行 agy-lan doctor --fix 自动修复）"
+      fi
+    fi
+  elif [[ "$os_name" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    if [[ -f "$SYSTEMD_UNIT_PATH" ]] && grep -Fq "$NODE_DIR" "$SYSTEMD_UNIT_PATH" 2>/dev/null && grep -Fq "AGY_LAN_CONFIG_DIR" "$SYSTEMD_UNIT_PATH" 2>/dev/null; then
+      echo "✓ 守护配置 (systemd): ${SYSTEMD_UNIT_PATH}（PATH 含 ${NODE_DIR}）"
+    else
+      if [[ "$fix_mode" == "1" ]]; then
+        write_systemd_unit
+        needs_restart=1
+        echo "✓ 已重写 systemd --user 守护配置（刷新 PATH 与 AGY_LAN_CONFIG_DIR）: ${SYSTEMD_UNIT_PATH}"
+      else
+        echo "! 守护配置 (systemd): 缺失或未包含当前 Node PATH (${NODE_DIR}) / AGY_LAN_CONFIG_DIR（运行 agy-lan doctor --fix 自动修复）"
+      fi
+    fi
+  fi
+
+  # 6. Tailscale status
+  check_tailscale_status
+
+  # 7. Live health (with --fix auto-restart if needed)
+  local healthy=0
+  local health_json=""
   if health_json="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null)"; then
+    healthy=1
+  fi
+
+  if [[ "$fix_mode" == "1" && ( "$healthy" == "0" || "$needs_restart" == "1" ) ]]; then
+    echo "… 正在按最新守护配置重启服务并复核健康检查..."
+    if restart_daemon_service "$port"; then
+      health_json="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null || true)"
+      healthy=1
+      echo "✓ 自动重启并恢复健康: http://127.0.0.1:${port}/api/health -> ${health_json}"
+    else
+      echo "✗ 自动重启后健康检查仍失败，请查看 agy-lan logs"
+      ok=0
+    fi
+  elif [[ "$healthy" == "1" ]]; then
     echo "✓ 健康检查: http://127.0.0.1:${port}/api/health -> ${health_json}"
   else
-    echo "✗ 健康检查失败: http://127.0.0.1:${port}/api/health 无响应（请执行 agy-lan start）"
+    echo "✗ 健康检查失败: http://127.0.0.1:${port}/api/health 无响应（请执行 agy-lan start 或 agy-lan doctor --fix）"
     ok=0
   fi
 
@@ -212,23 +415,30 @@ run_doctor() {
 cmd="${1:-status}"
 case "$cmd" in
   install-daemon|start)
+    port="$(get_port)"
     if [[ "$(uname -s)" == "Darwin" ]]; then
       write_plist
       launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
-      sleep 0.6
+      sleep 0.5
       launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
-      sleep 1
-      echo "✓ 常驻服务已启动（macOS launchd 开机自启）"
+      if wait_for_health "$port"; then
+        echo "✓ 常驻服务已启动（macOS launchd: ${PLIST_LABEL}）"
+      else
+        echo "! 已注册 launchd 服务，但 /api/health 暂未就绪，请检查 agy-lan logs" >&2
+      fi
       print_urls_and_qr
-    elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       write_systemd_unit
       systemctl --user daemon-reload
       systemctl --user enable --now "$SYSTEMD_UNIT_NAME"
-      sleep 1
-      echo "✓ 常驻服务已启动（Linux systemd --user）"
+      if wait_for_health "$port"; then
+        echo "✓ 常驻服务已启动（Linux systemd --user）"
+      else
+        echo "! 已启动 systemd 服务，但 /api/health 暂未就绪，请检查 agy-lan logs" >&2
+      fi
       print_urls_and_qr
     else
-      echo "当前环境不支持自动守护进程，请直接运行: node ${PROJECT_DIR}/server/index.mjs"
+      echo "当前环境不支持自动守护进程，请直接运行: node \"${PROJECT_DIR}/server/index.mjs\""
       exit 0
     fi
     ;;
@@ -237,10 +447,11 @@ case "$cmd" in
       echo "仅 Linux 支持 install-systemd，macOS 请使用 agy-lan start" >&2
       exit 1
     fi
+    port="$(get_port)"
     write_systemd_unit
     systemctl --user daemon-reload
     systemctl --user enable --now "$SYSTEMD_UNIT_NAME"
-    sleep 1
+    wait_for_health "$port" || true
     echo "✓ 已安装并启动 Linux systemd --user 服务: ${SYSTEMD_UNIT_PATH}"
     echo "  提示：如需注销 SSH 后继续常驻，请运行: loginctl enable-linger \"\$USER\""
     print_urls_and_qr
@@ -254,25 +465,30 @@ case "$cmd" in
     echo "✓ 服务已停止"
     ;;
   restart)
+    port="$(get_port)"
     if [[ "$(uname -s)" == "Darwin" ]]; then
       write_plist
-      if launchctl print "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1; then
-        launchctl kickstart -k "gui/$(id -u)/${PLIST_LABEL}"
+      launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
+      sleep 0.5
+      launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
+      if wait_for_health "$port"; then
+        echo "✓ 服务已重启"
       else
-        launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
+        echo "! 已重启 launchd 服务，但 /api/health 暂未就绪，请检查 agy-lan logs" >&2
       fi
-      sleep 1
-      echo "✓ 服务已重启"
       print_urls_and_qr
-    elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+    elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       write_systemd_unit
       systemctl --user daemon-reload
       systemctl --user restart "$SYSTEMD_UNIT_NAME"
-      sleep 1
-      echo "✓ 服务已重启"
+      if wait_for_health "$port"; then
+        echo "✓ 服务已重启"
+      else
+        echo "! 已重启 systemd 服务，但 /api/health 暂未就绪，请检查 agy-lan logs" >&2
+      fi
       print_urls_and_qr
     else
-      echo "请手动重启: node ${PROJECT_DIR}/server/index.mjs"
+      echo "请手动重启: node \"${PROJECT_DIR}/server/index.mjs\""
     fi
     ;;
   uninstall-daemon)
@@ -288,9 +504,9 @@ case "$cmd" in
     ;;
   status)
     port="$(get_port)"
-    if curl -fsS "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+    if curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
       echo "● 运行中 (http://127.0.0.1:${port}/)"
-      curl -fsS "http://127.0.0.1:${port}/api/health"
+      curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health"
       echo ""
       print_urls_and_qr
     else
@@ -299,12 +515,13 @@ case "$cmd" in
     fi
     ;;
   doctor)
-    run_doctor
+    run_doctor "${2:-}"
     ;;
   qr)
     print_urls_and_qr
     ;;
   logs)
+    touch "${LOG_DIR}/stdout.log" "${LOG_DIR}/stderr.log"
     tail -n 60 -f "${LOG_DIR}/stdout.log" "${LOG_DIR}/stderr.log"
     ;;
   reset-pin)
@@ -320,20 +537,22 @@ case "$cmd" in
         exit 1
       fi
     fi
-    NEW_PIN="$new_pin" AGY_LAN_CONFIG_DIR="$CONFIG_DIR" "$NODE_BIN" --input-type=module -e "
-      import { setPin } from '${PROJECT_DIR}/server/config.mjs';
+    PROJECT_DIR="$PROJECT_DIR" NEW_PIN="$new_pin" AGY_LAN_CONFIG_DIR="$CONFIG_DIR" "$NODE_BIN" --input-type=module -e '
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+      const { setPin } = await import(pathToFileURL(path.join(process.env.PROJECT_DIR, "server/config.mjs")).href);
       setPin(process.env.NEW_PIN);
-      console.log('✓ 访问口令已更新（已加盐哈希存储）');
-    "
+      console.log("✓ 访问口令已更新（已加盐哈希存储）");
+    '
     ;;
   install-hook)
     install_hook
     ;;
   register-desktop)
-    "${PROJECT_DIR}/scripts/desktop-hook-register.sh"
+    AGY_LAN_CONFIG_DIR="$CONFIG_DIR" "${PROJECT_DIR}/scripts/desktop-hook-register.sh"
     ;;
   *)
-    echo "用法: agy-lan {start|stop|restart|status|doctor|qr|logs|reset-pin|install-hook|register-desktop|install-daemon|install-systemd|uninstall-daemon}"
+    echo "用法: agy-lan {start|stop|restart|status|doctor [--fix]|qr|logs|reset-pin|install-hook|register-desktop|install-daemon|install-systemd|uninstall-daemon}"
     exit 1
     ;;
 esac

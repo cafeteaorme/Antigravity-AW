@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.14.0] - 2026-12-15
+
+### Security, Reliability & New Features
+- **安全沙箱与鉴权加固**：修复符号链接逃逸、macOS APFS 大小写绕过与敏感文件黑名单；传统 `/api/fs/*` 接口统一收口沙箱；上传与本地预览强化 CSP 隔离；异步 `scrypt` 登录校验与可信代理校验；`serveStaticFile` 防崩与优雅退出。
+- **核心稳定与跨端同步修复**：修复桌面派单弹窗崩溃、设置页重复监听、切会话竞态、一键同步桌面端 `dryRun` 与横幅残留、共享 `markdown.js` 单引号高亮错乱与行内代码 `undefined`、子路径 Bark 截断、LAN Swarm 钻取返回及跨 AW 中性共享层 `~/.config/aw-shared/`。
+- **新特性**：`Cmd+K` 万能指令面板（`>`/`@`/`#`）、高危权限风险雷达、语音速记派单、长按状态灯连接与性能诊断浮窗、会话一键复盘沉淀、SSE `Last-Event-ID` 断流续传、`agy-lan doctor --fix` 与零依赖 `node:test` 单测 + GitHub Actions CI。
+- **Service Worker 升级至 `agy-lan-v2.14.0`**。
+
 ## [2.13.0] - 2026-12-14
 
 ### Added & Upgraded

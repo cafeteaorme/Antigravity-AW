@@ -147,13 +147,20 @@ export function readFilePreview(targetPath) {
 
   const maxBytes = 512 * 1024;
   const readLen = Math.min(st.size, maxBytes);
-  const fd = fs.openSync(resolved, 'r');
-  const buf = Buffer.alloc(readLen);
-  fs.readSync(fd, buf, 0, readLen, 0);
-  fs.closeSync(fd);
+  let buf = Buffer.alloc(0);
+  if (readLen > 0) {
+    const fd = fs.openSync(resolved, 'r');
+    const rawBuf = Buffer.alloc(readLen);
+    try {
+      const bytesRead = fs.readSync(fd, rawBuf, 0, readLen, 0);
+      buf = rawBuf.subarray(0, bytesRead);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
 
   // Heuristic binary check (NUL byte in first 4KB)
-  const sample = buf.subarray(0, Math.min(4096, readLen));
+  const sample = buf.subarray(0, Math.min(4096, buf.length));
   const looksBinary = sample.includes(0);
   if (looksBinary && kind === 'binary') {
     return {

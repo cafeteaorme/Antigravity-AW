@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   BRIDGE_FILE,
@@ -76,7 +77,7 @@ export function getBrainSwarmSnapshot(convId) {
 
 // Short-lived caches
 let convServiceCache = { map: new Map(), fetchedAt: 0, online: false };
-let sqliteCache = { data: null, fetchedAt: 0, mtimeMs: 0 };
+let sqliteCache = { data: null, fetchedAt: 0, mtimeMs: 0, walSize: 0 };
 const tailInspectCache = new Map(); // path -> { mtimeMs, grillCount, data }
 const pendingCreatedConvs = new Map(); // convId -> { id, title, model, projectId, projectName, workspacePath, promptText, createdAt, expiresAt }
 
@@ -428,28 +429,51 @@ function extractUserRequest(raw = '') {
 }
 
 function readFirstLines(filePath, maxBytes = 32768) {
+  let fd = null;
   try {
-    const fd = fs.openSync(filePath, 'r');
+    fd = fs.openSync(filePath, 'r');
     const buf = Buffer.alloc(maxBytes);
     const bytes = fs.readSync(fd, buf, 0, maxBytes, 0);
-    fs.closeSync(fd);
     return buf.subarray(0, bytes).toString('utf8').split('\n');
   } catch {
     return [];
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
 }
 
-function readLastLines(filePath, maxBytes = 32768) {
+function readLastLines(filePath, initialMaxBytes = 32768) {
   try {
     const st = fs.statSync(filePath);
-    const start = Math.max(0, st.size - maxBytes);
-    const len = st.size - start;
-    const fd = fs.openSync(filePath, 'r');
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, start);
-    fs.closeSync(fd);
-    const lines = buf.toString('utf8').split('\n').filter(Boolean);
-    return start > 0 ? lines.slice(1) : lines;
+    if (st.size <= 0) return [];
+    const windows = [...new Set([initialMaxBytes, 32 * 1024, 128 * 1024, 512 * 1024])]
+      .filter((w) => w >= initialMaxBytes)
+      .sort((a, b) => a - b);
+    for (const winBytes of windows) {
+      const start = Math.max(0, st.size - winBytes);
+      const len = st.size - start;
+      if (len <= 0) return [];
+      let fd = null;
+      let chunkBuf = Buffer.alloc(0);
+      try {
+        fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(len);
+        const bytesRead = fs.readSync(fd, buf, 0, len, start);
+        chunkBuf = buf.subarray(0, bytesRead);
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+      }
+      const lines = chunkBuf.toString('utf8').split('\n').filter(Boolean);
+      const result = start > 0 ? lines.slice(1) : lines;
+      if (result.length > 0 || start === 0) {
+        return result;
+      }
+    }
+    return [];
   } catch {
     return [];
   }
@@ -533,12 +557,30 @@ function listArtifactsInDir(convDir) {
 
 // --- Read-only SQLite Index Loader (conversation_summaries.db) ---
 function loadSqliteIndex(force = false) {
+  const emptyIndex = () => ({
+    summaryById: new Map(),
+    projectNameById: new Map(),
+    projectWorkspaceById: new Map(),
+    childrenByParent: new Map(),
+  });
   if (!fs.existsSync(SUMMARIES_DB_PATH)) {
-    return { summaryById: new Map(), projectNameById: new Map(), projectWorkspaceById: new Map(), childrenByParent: new Map() };
+    return emptyIndex();
   }
   let mtimeMs = 0;
+  let walSize = 0;
   try { mtimeMs = fs.statSync(SUMMARIES_DB_PATH).mtimeMs; } catch {}
-  if (!force && sqliteCache.data && sqliteCache.mtimeMs === mtimeMs && Date.now() - sqliteCache.fetchedAt < 4000) {
+  try {
+    const walSt = fs.statSync(`${SUMMARIES_DB_PATH}-wal`);
+    if (walSt.mtimeMs > mtimeMs) mtimeMs = walSt.mtimeMs;
+    walSize = walSt.size;
+  } catch {}
+  if (
+    !force
+    && sqliteCache.data
+    && sqliteCache.mtimeMs === mtimeMs
+    && sqliteCache.walSize === walSize
+    && Date.now() - sqliteCache.fetchedAt < 4000
+  ) {
     return sqliteCache.data;
   }
 
@@ -548,8 +590,10 @@ function loadSqliteIndex(force = false) {
   const childrenByParent = new Map();
 
   let db;
+  let failed = false;
   try {
     db = new DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+    try { db.exec('PRAGMA busy_timeout = 1000'); } catch {}
 
     // 1. Project names & archived flags from conversations_fts
     const archivedSet = new Set();
@@ -635,13 +679,18 @@ function loadSqliteIndex(force = false) {
       }
     } catch {}
   } catch {
-    // Graceful fallback if sqlite is temporarily locked or unavailable
+    // Graceful fallback if sqlite is temporarily locked or unavailable — never poison cache!
+    failed = true;
   } finally {
     try { db?.close(); } catch {}
   }
 
+  if (failed) {
+    return sqliteCache.data || emptyIndex();
+  }
+
   const data = { summaryById, projectNameById, projectWorkspaceById, childrenByParent };
-  sqliteCache = { data, fetchedAt: Date.now(), mtimeMs };
+  sqliteCache = { data, fetchedAt: Date.now(), mtimeMs, walSize };
   return data;
 }
 
@@ -654,6 +703,7 @@ export function searchDesktopFts(rawQuery, limit = 80) {
   let db;
   try {
     db = new DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+    try { db.exec('PRAGMA busy_timeout = 1000'); } catch {}
     // Build safe FTS5 token query (quote each whitespace term with prefix *)
     const terms = q.split(/\s+/).filter(Boolean).map((t) => `"${t.replace(/"/g, '""')}"*`);
     if (terms.length > 0) {
@@ -678,11 +728,12 @@ export function searchDesktopFts(rawQuery, limit = 80) {
 
     // Fallback LIKE match on title/preview/workspace for CJK substrings when FTS5 tokenization misses
     if (matches.size < 15) {
-      const likePat = `%${q}%`;
+      const escapedLike = q.replace(/[\\%_]/g, '\\$&');
+      const likePat = `%${escapedLike}%`;
       const likeRows = db.prepare(`
         SELECT conversation_id, title, preview
         FROM conversation_summaries
-        WHERE title LIKE ? OR preview LIKE ? OR workspace_uris LIKE ?
+        WHERE title LIKE ? ESCAPE '\\' OR preview LIKE ? ESCAPE '\\' OR workspace_uris LIKE ? ESCAPE '\\'
         LIMIT ?
       `).all(likePat, likePat, likePat, limit);
       for (const r of likeRows) {
@@ -789,13 +840,22 @@ export function registerDesktopBridge({ address, csrfToken, projectId = '', conv
     registeredAt: new Date().toISOString(),
   };
   fs.mkdirSync(path.dirname(BRIDGE_FILE), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(BRIDGE_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
+  const tmp = `${BRIDGE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, BRIDGE_FILE);
   convServiceCache.fetchedAt = 0;
   return { ok: true, registeredAt: data.registeredAt };
 }
 
 function readBridgeData() {
   return readJsonSafe(BRIDGE_FILE, null);
+}
+
+export function getDesktopBridgePort() {
+  const bridge = readBridgeData();
+  const addr = String(bridge?.address || '').trim();
+  const m = addr.match(/:(\d+)$/);
+  return m ? Number(m[1]) : 0;
 }
 
 async function callConversationService(bridge, method, body, timeoutMs = 3000) {
@@ -1441,12 +1501,20 @@ export async function getDesktopConversation(convId) {
     if (st.size <= 3 * 1024 * 1024) {
       rawText = fs.readFileSync(transcriptPath, 'utf8');
     } else {
-      const fd = fs.openSync(transcriptPath, 'r');
-      const len = 2 * 1024 * 1024;
-      const buf = Buffer.alloc(len);
-      fs.readSync(fd, buf, 0, len, st.size - len);
-      fs.closeSync(fd);
-      const text = buf.toString('utf8');
+      const len = Math.min(st.size, 2 * 1024 * 1024);
+      let fd = null;
+      let chunkBuf = Buffer.alloc(0);
+      try {
+        fd = fs.openSync(transcriptPath, 'r');
+        const buf = Buffer.alloc(len);
+        const bytesRead = fs.readSync(fd, buf, 0, len, st.size - len);
+        chunkBuf = buf.subarray(0, bytesRead);
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+      }
+      const text = chunkBuf.toString('utf8');
       const nl = text.indexOf('\n');
       rawText = nl >= 0 ? text.slice(nl + 1) : text;
     }
@@ -1477,6 +1545,7 @@ export async function getDesktopConversation(convId) {
     const fullMap = needsFull ? loadFullLineMap(fullTranscriptPath) : new Map();
 
     const subagentIdsByStep = new Map();
+    const usedSubagentSteps = new Set();
     for (let i = 0; i < parsedSteps.length; i++) {
       const step = parsedSteps[i];
       if (step.type === 'GENERIC' && typeof step.content === 'string') {
@@ -1540,9 +1609,12 @@ export async function getDesktopConversation(convId) {
             }
             let subagentConvId = '';
             if (tc.name === 'invoke_subagent') {
-              for (let k = 1; k <= 4 && i + k < parsedSteps.length; k++) {
-                const sid = subagentIdsByStep.get(parsedSteps[i + k].step_index);
+              for (let k = 1; k <= 8 && i + k < parsedSteps.length; k++) {
+                const candidateStepIdx = parsedSteps[i + k].step_index;
+                if (usedSubagentSteps.has(candidateStepIdx)) continue;
+                const sid = subagentIdsByStep.get(candidateStepIdx);
                 if (sid && resolveBrainDir(sid)) {
+                  usedSubagentSteps.add(candidateStepIdx);
                   subagentConvId = sid;
                   const roleLabel = unquoteArg(tc.args?.Role) || unquoteArg(tc.args?.TypeName) || '子智能体';
                   const existing = discoveredSubagents.get(sid);
@@ -1875,7 +1947,7 @@ export async function dispatchToDesktop({
   // Append uploaded attachment paths so Desktop Agent can inspect images/files directly
   if (Array.isArray(attachments) && attachments.length > 0) {
     const attLines = attachments
-      .map((a) => a?.absPath || a?.path || '')
+      .map((a) => a?.savedPath || a?.absPath || a?.path || '')
       .filter(Boolean)
       .map((p) => `- ${p}`);
     if (attLines.length > 0) {
@@ -1988,7 +2060,7 @@ export async function updateDesktopConversation(convId, annotations, opts = {}) 
   return { ok: true, syncedToDesktop, annotations: localSaved };
 }
 
-export function createDesktopWatcher(onChange) {
+export function createDesktopWatcher(onChange, { hasClients = null, maxWatched = 32 } = {}) {
   const watchedIds = new Map();
   let timer = null;
 
@@ -2012,7 +2084,19 @@ export function createDesktopWatcher(onChange) {
 
   function watch(convId) {
     if (!UUID_RE.test(String(convId || ''))) return;
-    watchedIds.set(convId, { sig: computeSig(convId), watchedAt: Date.now() });
+    if (watchedIds.has(convId)) {
+      const existing = watchedIds.get(convId);
+      existing.watchedAt = Date.now();
+      watchedIds.delete(convId);
+      watchedIds.set(convId, existing);
+    } else {
+      while (watchedIds.size >= maxWatched) {
+        const oldestKey = watchedIds.keys().next().value;
+        if (oldestKey === undefined) break;
+        watchedIds.delete(oldestKey);
+      }
+      watchedIds.set(convId, { sig: computeSig(convId), watchedAt: Date.now() });
+    }
     ensureLoop();
   }
 
@@ -2020,9 +2104,19 @@ export function createDesktopWatcher(onChange) {
     watchedIds.delete(convId);
   }
 
+  function stop() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
   function ensureLoop() {
     if (timer) return;
     timer = setInterval(() => {
+      if (typeof hasClients === 'function' && !hasClients()) {
+        return;
+      }
       const now = Date.now();
       for (const [convId, info] of watchedIds.entries()) {
         if (now - info.watchedAt > 30 * 60 * 1000) {
@@ -2042,5 +2136,10 @@ export function createDesktopWatcher(onChange) {
     }, 1000);
   }
 
-  return { watch, unwatch };
+  return {
+    watch,
+    unwatch,
+    stop,
+    getWatchedCount: () => watchedIds.size,
+  };
 }

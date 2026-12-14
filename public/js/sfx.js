@@ -1,6 +1,6 @@
 /* ==========================================================================
    sfx.js — Zero-Asset Web Audio API Procedural Sound Synthesizer
-   3-channel independent Refined tactile audio palette:
+   3-channel independent refined tactile audio palette:
    - Channel 1 (Action): send, slash command, success, error
    - Channel 2 (Nav): tap, toggle, modal open/close, page switch
    - Channel 3 (Chime): task completion & approval attention chime
@@ -82,7 +82,10 @@ function ensureCtx(force = false) {
     }
   }
   if (ctx.state === 'suspended') {
-    try { ctx.resume(); } catch {}
+    try {
+      const p = ctx.resume();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {}
   }
   if (!noiseBuf && ctx) {
     const len = Math.floor(ctx.sampleRate * 0.5);
@@ -97,7 +100,7 @@ function ensureCtx(force = false) {
 
 function playTone(freq, dur, type, gainPeak, freqEnd = null, delay = 0) {
   const ac = ensureCtx(true);
-  if (!ac) return;
+  if (!ac || ac.state !== 'running') return;
   const peak = Math.max(0.0005, gainPeak * masterVol);
   const t0 = ac.currentTime + delay;
   const osc = ac.createOscillator();
@@ -118,7 +121,7 @@ function playTone(freq, dur, type, gainPeak, freqEnd = null, delay = 0) {
 
 function playFilteredNoise(dur, gainPeak, filterType, freqStart, freqEnd, qVal = 1.5, delay = 0, attackSec = 0.008) {
   const ac = ensureCtx(true);
-  if (!ac || !noiseBuf) return;
+  if (!ac || ac.state !== 'running' || !noiseBuf) return;
   const peak = Math.max(0.0005, gainPeak * masterVol);
   const t0 = ac.currentTime + delay;
   const src = ac.createBufferSource();

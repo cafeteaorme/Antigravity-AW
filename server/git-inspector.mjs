@@ -119,8 +119,8 @@ function countUntrackedFileLines(repoRoot, relPath) {
   try {
     const full = path.resolve(repoRoot, relPath);
     if (!full.startsWith(repoRoot + path.sep)) return 0;
-    const st = fs.statSync(full);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_UNTRACKED_LINECOUNT_BYTES) return 0;
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > MAX_UNTRACKED_LINECOUNT_BYTES) return 0;
     const buf = fs.readFileSync(full);
     const sample = buf.subarray(0, Math.min(4096, buf.length));
     if (sample.includes(0)) return 0;
@@ -331,29 +331,33 @@ function truncateUtf8(str, maxBytes) {
 
 function buildUntrackedFileDiff(repoRoot, relPath) {
   const full = path.resolve(repoRoot, relPath);
-  if (!full.startsWith(repoRoot + path.sep) || !fs.existsSync(full)) {
+  if (!full.startsWith(repoRoot + path.sep)) {
     return { diff: '', truncated: false, added: 0, removed: 0 };
   }
   let st;
   try {
-    st = fs.statSync(full);
+    st = fs.lstatSync(full);
   } catch {
     return { diff: '', truncated: false, added: 0, removed: 0 };
   }
-  if (!st.isFile()) {
+  if (st.isSymbolicLink() || !st.isFile()) {
     return { diff: '', truncated: false, added: 0, removed: 0 };
   }
 
   const readLen = Math.min(st.size, MAX_UNTRACKED_PREVIEW_BYTES);
-  const fd = fs.openSync(full, 'r');
-  const buf = Buffer.alloc(readLen);
-  try {
-    fs.readSync(fd, buf, 0, readLen, 0);
-  } finally {
-    fs.closeSync(fd);
+  let buf = Buffer.alloc(0);
+  if (readLen > 0) {
+    const fd = fs.openSync(full, 'r');
+    const rawBuf = Buffer.alloc(readLen);
+    try {
+      const bytesRead = fs.readSync(fd, rawBuf, 0, readLen, 0);
+      buf = rawBuf.subarray(0, bytesRead);
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
-  const sample = buf.subarray(0, Math.min(4096, readLen));
+  const sample = buf.subarray(0, Math.min(4096, buf.length));
   if (sample.includes(0)) {
     return {
       diff: [
@@ -479,26 +483,35 @@ export async function getGitDiff(cwd, file = '') {
     rawDiff = parts.join('\n');
   }
 
-  if (!safeFile && !rawDiff.trim()) {
-    try {
-      const { stdout } = await runGit(repoRoot, ['status', '--porcelain=v1', '-uall', '-z']);
-      const untrackedFiles = [];
-      for (const tok of String(stdout || '').split('\0')) {
-        if (tok.startsWith('?? ')) {
-          const rel = tok.slice(3);
-          if (rel) untrackedFiles.push(rel);
-          if (untrackedFiles.length >= 8) break;
+  if (!safeFile) {
+    const currentBytes = Buffer.byteLength(rawDiff, 'utf8');
+    const maxUntracked = rawDiff.trim() ? 5 : 8;
+    if (!rawDiff.trim() || currentBytes < MAX_DIFF_BYTES * 0.75) {
+      try {
+        const { stdout } = await runGit(repoRoot, ['status', '--porcelain=v1', '-uall', '-z']);
+        const untrackedFiles = [];
+        for (const tok of String(stdout || '').split('\0')) {
+          if (tok.startsWith('?? ')) {
+            const rel = tok.slice(3);
+            if (rel) untrackedFiles.push(rel);
+            if (untrackedFiles.length >= maxUntracked) break;
+          }
         }
-      }
-      if (untrackedFiles.length > 0) {
-        const chunks = [];
-        for (const rel of untrackedFiles) {
-          const preview = buildUntrackedFileDiff(repoRoot, rel);
-          if (preview.diff) chunks.push(preview.diff);
+        if (untrackedFiles.length > 0) {
+          const chunks = rawDiff.trim() ? [rawDiff.trimEnd()] : [];
+          let accBytes = currentBytes;
+          for (const rel of untrackedFiles) {
+            const preview = buildUntrackedFileDiff(repoRoot, rel);
+            if (preview.diff) {
+              chunks.push(preview.diff);
+              accBytes += Buffer.byteLength(preview.diff, 'utf8');
+              if (accBytes >= MAX_DIFF_BYTES) break;
+            }
+          }
+          rawDiff = chunks.join('\n\n');
         }
-        rawDiff = chunks.join('\n\n');
-      }
-    } catch {}
+      } catch {}
+    }
   }
 
   const { added, removed } = countDiffLines(rawDiff);

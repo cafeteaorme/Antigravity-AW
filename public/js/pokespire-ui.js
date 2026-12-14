@@ -63,8 +63,10 @@ export function syncSlidingTabs(root = document) {
 
 // --- 2. Pure-Math Micro-Tilt & Specular Sheen (Desktop Fine Pointer ONLY) ---
 const TILT_SELECTOR = '.worker-card, .ws-card, .lock-card, .swarm-hero, .empty-state';
+const TILT_RECT_TTL_MS = 250;
 let activeTiltEl = null;
 let cachedTiltRect = null;
+let cachedTiltRectAt = 0;
 
 function clearTilt(el) {
   if (!el) return;
@@ -76,6 +78,11 @@ function clearTilt(el) {
 }
 
 export function initTiltDelegation() {
+  document.addEventListener('scroll', () => {
+    cachedTiltRect = null;
+    cachedTiltRectAt = 0;
+  }, { passive: true, capture: true });
+
   document.addEventListener('pointerover', (e) => {
     if (!isPokespireActive() || !FINE_POINTER_MQ.matches || getMotionTier() === 'minimal') return;
     const card = e.target?.closest?.(TILT_SELECTOR);
@@ -83,15 +90,22 @@ export function initTiltDelegation() {
     if (activeTiltEl) clearTilt(activeTiltEl);
     activeTiltEl = card;
     cachedTiltRect = card.getBoundingClientRect();
+    cachedTiltRectAt = performance.now();
     card.classList.add('ps-tilting');
   }, { passive: true });
 
   document.addEventListener('pointermove', (e) => {
-    if (!activeTiltEl || !cachedTiltRect || !isPokespireActive() || !FINE_POINTER_MQ.matches || getMotionTier() === 'minimal') return;
+    if (!activeTiltEl || !isPokespireActive() || !FINE_POINTER_MQ.matches || getMotionTier() === 'minimal') return;
     if (!activeTiltEl.isConnected) {
       activeTiltEl = null;
       cachedTiltRect = null;
+      cachedTiltRectAt = 0;
       return;
+    }
+    const now = performance.now();
+    if (!cachedTiltRect || now - cachedTiltRectAt > TILT_RECT_TTL_MS) {
+      cachedTiltRect = activeTiltEl.getBoundingClientRect();
+      cachedTiltRectAt = now;
     }
     const r = cachedTiltRect;
     if (r.width <= 0 || r.height <= 0) return;

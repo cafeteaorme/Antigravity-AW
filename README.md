@@ -21,7 +21,7 @@
 
 ---
 
-## 核心特性（v2.13.0）
+## 核心特性（v2.14.0）
 
 ### 1. 桌面端 Antigravity 1:1 实时镜像与联动
 - **原生 SQLite 索引直连 + 2 秒实时同步**：只读读取 `~/.gemini/antigravity/conversation_summaries.db` 与 `transcript_full.jsonl`，即使桌面端离线也保留官方标题、项目归属、真实工作区路径、步数与完整回复（无截断）。
@@ -34,7 +34,7 @@
 - **基于本机 `agy acp` 无缝续聊**：继承你本机已登录的 `agy`（全量模型、思考强度、Skills、MCP、Rules 与 `agy usage` 实时双行额度概览）；在任意桌面会话底部发消息会自动携带上下文原地续聊，也可在设置中切换为「派单给桌面端」。
 - **独立持久化「旁路提问」工作台（右侧第 4 页签「旁路」）**：顶部聊天下拉栏与输入框左侧双入口直达，支持多轮连续只读追问（不污染主会话历史、跨设备刷新持久同步），并支持单条/批量**「合并到主会话」**或「带入输入框微调」。
 - **运行中「停止 + 发送」双按钮**：AI 输出期间可随时发下一条指令，在设置中自由选择「排队等待（回合结束自动续发）」或「立即插话（优雅中断后立刻发出）」。
-- **快捷工作台（插件 / 技能 / Prompt 模板）**：自动扫描本机 `~/.gemini/config/plugins/` 与 `~/.gemini/config/skills/`，支持搜索、分类筛选、常用收藏与自定义 Prompt 模板一键填入。
+- **快捷工作台（插件 / 技能 / Prompt 模板）与跨 AW 无缝接力**：自动扫描本机 `~/.gemini/config/plugins/` 与 `~/.gemini/config/skills/`，支持搜索、分类筛选、常用收藏与自定义 Prompt 模板一键填入；并通过中性共享目录 `~/.config/aw-shared/` 与 Codex AW 自动双向同步工作区书签、Bark 推送配置及 24 小时 TTL 原子会话交接包（Cross-AW Handoff）。
 
 ### 3. 精致阅读、多端自适应与 PWA 体验
 - **双 UI 风格 × 5 套深浅配色 × 字体缩放**：提供「精工玻璃版 / 经典原版」双风格、`经典黑曜石 / 午夜玻璃 / 鎏金黄铜 / 澄空浅蓝 / 暖瓷奶油` 5 套配色、按设备独立记忆的 `85%–130%` 字体缩放与 Web Audio 程序化微音效。
@@ -143,17 +143,19 @@ AGY_LAN_INIT_PIN="请替换为你的口令" ./scripts/install.sh --yes
 ## 常用运维命令（`agy-lan`）
 
 ```bash
-agy-lan doctor            # 全链路自检（Node/sqlite、agy、配置、Hook、/api/health 与访问地址）
+agy-lan doctor            # 全链路自检（Node/sqlite、agy、配置与权限、Hook、守护 PATH、Tailscale 与 /api/health）
+agy-lan doctor --fix      # 自动修复配置权限(0600)、补装 Hook、刷新守护 PATH 并安全重启服务
 agy-lan status            # 查看服务健康状态与局域网 / Tailscale 地址
 agy-lan qr                # 打印访问地址（已装 qrencode 或 python qrcode 时输出终端二维码）
 agy-lan start             # 启动常驻守护进程（macOS launchd / Linux systemd --user）
-agy-lan restart           # 热重启服务（更新代码或修改端口后使用）
+agy-lan restart           # 完整卸载重装并热重启服务（更新代码、端口或 Node 路径后使用）
 agy-lan stop              # 停止后台服务
 agy-lan logs              # 实时查看 stdout / stderr 日志
 agy-lan reset-pin         # 重新设置登录访问口令（支持 AGY_LAN_NEW_PIN 非交互修改）
 agy-lan install-hook      # 写入全局桌面桥接 Hook（~/.gemini/config/hooks.json）
 agy-lan register-desktop  # 在桌面端 Antigravity 内手动刷新一次桥接状态
 agy-lan uninstall-daemon  # 卸载开机自启守护进程
+node --test tests/core.test.mjs  # 运行零外部依赖核心单测套件
 ```
 
 ---
@@ -166,10 +168,12 @@ agy-lan uninstall-daemon  # 卸载开机自启守护进程
 | `AGY_LAN_HOST` | `0.0.0.0` | 监听地址（`0.0.0.0` 同时监听局域网与 Tailscale） |
 | `AGY_LAN_INIT_PIN` | 随机 6 位 | 首次初始化 `config.json` 时的初始访问口令 |
 | `AGY_LAN_CONFIG_DIR` | `~/.config/antigravity-lan` | 自定义配置与数据目录（支持多开实例） |
+| `AW_SHARED_DIR` | `~/.config/aw-shared` | 跨 AW（Antigravity / Codex）中性共享目录（同步书签、Bark 配置与 `handoffs/` 原子交接包） |
 | `AGY_BIN` | 自动探测 | 手动指定 `agy` 可执行文件路径 |
 | `~/.config/antigravity-lan/config.json` | `0600` | 本地持久化配置（端口、口令 scrypt 哈希、工作区书签、Bark 配置） |
 | `~/.config/antigravity-lan/auth-sessions.json` | `0600` | 已登录设备表（仅存 SHA-256 哈希，支持网页端一键踢出其他设备） |
 | `~/.config/antigravity-lan/btw-threads/` | `0700` | 按会话 ID 持久化的旁路提问多轮记录 |
+| `~/.config/aw-shared/handoffs/` | `0700` | 跨 AW 原子交接包目录（24 小时自动 TTL 过期清理） |
 
 ---
 

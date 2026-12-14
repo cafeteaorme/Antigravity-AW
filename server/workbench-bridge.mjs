@@ -3,12 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const SHARED_CONFIG_DIR = path.join(os.homedir(), '.config', 'antigravity-workbench');
+const SHARED_CONFIG_DIR = process.env.AW_SHARED_DIR
+  ? path.resolve(process.env.AW_SHARED_DIR)
+  : path.join(os.homedir(), '.config', 'aw-shared');
 const SHARED_CONFIG_PATH = path.join(SHARED_CONFIG_DIR, 'config.json');
 const GRILL_CARDS_PATH = path.join(SHARED_CONFIG_DIR, 'grill-cards.json');
 const HANDOFFS_DIR = path.join(SHARED_CONFIG_DIR, 'handoffs');
 const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
-const HANDOFF_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
+const HANDOFF_ID_RE = /^[a-zA-Z0-9_-]{4,96}$/;
 const PLUGINS_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 const SKILLS_DIR = path.join(os.homedir(), '.gemini', 'config', 'skills');
 
@@ -92,6 +94,41 @@ function defaultSharedConfig() {
   };
 }
 
+function readRawSharedConfig() {
+  try {
+    if (!fs.existsSync(SHARED_CONFIG_PATH)) return {};
+    const raw = JSON.parse(fs.readFileSync(SHARED_CONFIG_PATH, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRawSharedConfig(next) {
+  try {
+    if (!fs.existsSync(SHARED_CONFIG_DIR)) {
+      fs.mkdirSync(SHARED_CONFIG_DIR, { recursive: true, mode: 0o700 });
+    }
+    const tmp = `${SHARED_CONFIG_PATH}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, SHARED_CONFIG_PATH);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeWorkspacesList(workspaces) {
+  if (!Array.isArray(workspaces)) return [];
+  return workspaces
+    .filter((w) => w && typeof w.path === 'string' && w.path.trim())
+    .slice(0, 30)
+    .map((w) => ({
+      name: String(w.name || path.basename(w.path) || w.path).trim(),
+      path: String(w.path).trim(),
+    }));
+}
+
 export function loadSharedWorkbenchConfig() {
   const base = defaultSharedConfig();
   try {
@@ -106,6 +143,9 @@ export function loadSharedWorkbenchConfig() {
       customDescriptions: raw.customDescriptions && typeof raw.customDescriptions === 'object' ? raw.customDescriptions : {},
       promptTemplates: Array.isArray(raw.promptTemplates) ? raw.promptTemplates : base.promptTemplates,
       pinnedWorkspaces: Array.isArray(raw.pinnedWorkspaces) ? raw.pinnedWorkspaces : [],
+      pinnedWorkspacesUpdatedAt: typeof raw.pinnedWorkspacesUpdatedAt === 'string' ? raw.pinnedWorkspacesUpdatedAt : '',
+      bark: raw.bark && typeof raw.bark === 'object' ? raw.bark : undefined,
+      barkUpdatedAt: typeof raw.barkUpdatedAt === 'string' ? raw.barkUpdatedAt : '',
       uiPrefs: raw.uiPrefs && typeof raw.uiPrefs === 'object' ? raw.uiPrefs : base.uiPrefs,
     };
   } catch {
@@ -125,60 +165,85 @@ export function saveSharedWorkbenchConfig(patch = {}) {
       : cur.customDescriptions,
     promptTemplates: Array.isArray(patch.promptTemplates) ? patch.promptTemplates.slice(0, 50) : cur.promptTemplates,
     pinnedWorkspaces: Array.isArray(patch.pinnedWorkspaces)
-      ? patch.pinnedWorkspaces.slice(0, 30)
+      ? normalizeWorkspacesList(patch.pinnedWorkspaces)
       : (Array.isArray(cur.pinnedWorkspaces) ? cur.pinnedWorkspaces : []),
     uiPrefs: patch.uiPrefs && typeof patch.uiPrefs === 'object' ? { ...cur.uiPrefs, ...patch.uiPrefs } : cur.uiPrefs,
   };
-  if (!fs.existsSync(SHARED_CONFIG_DIR)) {
-    fs.mkdirSync(SHARED_CONFIG_DIR, { recursive: true, mode: 0o700 });
+  if (Array.isArray(patch.pinnedWorkspaces)) {
+    next.pinnedWorkspacesUpdatedAt = patch.pinnedWorkspacesUpdatedAt || new Date().toISOString();
   }
-  const tmp = `${SHARED_CONFIG_PATH}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, SHARED_CONFIG_PATH);
+  if (patch.bark && typeof patch.bark === 'object') {
+    next.bark = {
+      ...(cur.bark && typeof cur.bark === 'object' ? cur.bark : {}),
+      enabled: Boolean(patch.bark.enabled),
+      url: String(patch.bark.url || '').trim(),
+      sound: String(patch.bark.sound || 'bell').trim(),
+    };
+    next.barkUpdatedAt = patch.barkUpdatedAt || new Date().toISOString();
+  }
+  writeRawSharedConfig(next);
   return next;
 }
 
-export function getSharedPinnedWorkspaces() {
-  try {
-    if (!fs.existsSync(SHARED_CONFIG_PATH)) return [];
-    const raw = JSON.parse(fs.readFileSync(SHARED_CONFIG_PATH, 'utf8'));
-    if (!Array.isArray(raw?.pinnedWorkspaces)) return [];
-    return raw.pinnedWorkspaces
-      .filter((w) => w && typeof w.path === 'string' && w.path.trim())
-      .map((w) => ({
-        name: String(w.name || path.basename(w.path) || w.path).trim(),
-        path: String(w.path).trim(),
-      }));
-  } catch {
-    return [];
-  }
+export function readSharedSyncFields() {
+  const raw = readRawSharedConfig();
+  return {
+    pinnedWorkspaces: Array.isArray(raw.pinnedWorkspaces) ? normalizeWorkspacesList(raw.pinnedWorkspaces) : null,
+    pinnedWorkspacesUpdatedAt: typeof raw.pinnedWorkspacesUpdatedAt === 'string' ? raw.pinnedWorkspacesUpdatedAt : '',
+    bark: raw.bark && typeof raw.bark === 'object' ? raw.bark : null,
+    barkUpdatedAt: typeof raw.barkUpdatedAt === 'string' ? raw.barkUpdatedAt : '',
+  };
 }
 
-export function syncSharedPinnedWorkspaces(workspaces = []) {
+export function writeSharedPinnedWorkspaces(pinnedWorkspaces, updatedAt = new Date().toISOString()) {
+  if (!Array.isArray(pinnedWorkspaces)) return false;
+  const raw = readRawSharedConfig();
+  return writeRawSharedConfig({
+    ...raw,
+    pinnedWorkspaces: normalizeWorkspacesList(pinnedWorkspaces),
+    pinnedWorkspacesUpdatedAt: updatedAt,
+  });
+}
+
+export function writeSharedBarkConfig(bark, updatedAt = new Date().toISOString()) {
+  if (!bark || typeof bark !== 'object') return false;
+  const raw = readRawSharedConfig();
+  return writeRawSharedConfig({
+    ...raw,
+    bark: {
+      ...(raw.bark && typeof raw.bark === 'object' ? raw.bark : {}),
+      enabled: Boolean(bark.enabled),
+      url: String(bark.url || '').trim(),
+      sound: String(bark.sound || 'bell').trim(),
+    },
+    barkUpdatedAt: updatedAt,
+  });
+}
+
+export function getSharedPinnedWorkspaces() {
+  const fields = readSharedSyncFields();
+  return Array.isArray(fields.pinnedWorkspaces) ? fields.pinnedWorkspaces : [];
+}
+
+export function syncSharedPinnedWorkspaces(workspaces = [], updatedAt = new Date().toISOString()) {
   if (!Array.isArray(workspaces)) return [];
-  const cleaned = workspaces
-    .filter((w) => w && typeof w.path === 'string' && w.path.trim())
-    .slice(0, 30)
-    .map((w) => ({
-      name: String(w.name || path.basename(w.path) || w.path).trim(),
-      path: String(w.path).trim(),
-    }));
-  try {
-    saveSharedWorkbenchConfig({ pinnedWorkspaces: cleaned });
-  } catch {}
+  const cleaned = normalizeWorkspacesList(workspaces);
+  writeSharedPinnedWorkspaces(cleaned, updatedAt);
   return cleaned;
 }
 
-// --- Cross-Engine Atomic Handoff Exchange Box (~/.config/antigravity-workbench/handoffs/) ---
+// --- Cross-Engine Atomic Handoff Exchange Box (~/.config/aw-shared/handoffs/) ---
 
-export function pruneExpiredHandoffs(maxAgeMs = HANDOFF_TTL_MS) {
+export function pruneExpiredHandoffs(arg = HANDOFF_TTL_MS) {
+  const dir = typeof arg === 'string' ? arg : HANDOFFS_DIR;
+  const maxAgeMs = typeof arg === 'number' && Number.isFinite(arg) ? arg : HANDOFF_TTL_MS;
   try {
-    if (!fs.existsSync(HANDOFFS_DIR)) return 0;
+    if (!fs.existsSync(dir)) return 0;
     const now = Date.now();
     let removed = 0;
-    for (const ent of fs.readdirSync(HANDOFFS_DIR, { withFileTypes: true })) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
-      const fp = path.join(HANDOFFS_DIR, ent.name);
+      const fp = path.join(dir, ent.name);
       try {
         const st = fs.statSync(fp);
         let ts = st.mtimeMs;
@@ -199,6 +264,25 @@ export function pruneExpiredHandoffs(maxAgeMs = HANDOFF_TTL_MS) {
   }
 }
 
+export function writeHandoffRecord(record) {
+  if (!record || typeof record !== 'object') {
+    throw new Error('无效的交接数据');
+  }
+  const id = String(record.id || '').trim();
+  if (!HANDOFF_ID_RE.test(id)) {
+    throw new Error('无效的交接 ID');
+  }
+  pruneExpiredHandoffs();
+  if (!fs.existsSync(HANDOFFS_DIR)) {
+    fs.mkdirSync(HANDOFFS_DIR, { recursive: true, mode: 0o700 });
+  }
+  const fp = path.join(HANDOFFS_DIR, `${id}.json`);
+  const tmp = `${fp}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, fp);
+  return record;
+}
+
 export function createHandoffRecord({
   fromEngine = 'antigravity',
   toEngine = 'codex',
@@ -207,11 +291,10 @@ export function createHandoffRecord({
   summary = '',
   diffSnippet = '',
   sourceId = '',
+  fromId = '',
+  fromKind = '',
+  fromUrl = '',
 } = {}) {
-  pruneExpiredHandoffs();
-  if (!fs.existsSync(HANDOFFS_DIR)) {
-    fs.mkdirSync(HANDOFFS_DIR, { recursive: true, mode: 0o700 });
-  }
   const id = `ho_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
   const record = {
     id,
@@ -221,14 +304,13 @@ export function createHandoffRecord({
     title: String(title || '').trim().slice(0, 200),
     summary: String(summary || '').trim().slice(0, 12000),
     diffSnippet: String(diffSnippet || '').trim().slice(0, 8000),
-    sourceId: String(sourceId || '').trim(),
+    sourceId: String(sourceId || fromId || '').trim(),
+    fromId: String(fromId || sourceId || '').trim(),
+    fromKind: String(fromKind || '').trim(),
+    fromUrl: String(fromUrl || '').trim(),
     createdAt: new Date().toISOString(),
   };
-  const fp = path.join(HANDOFFS_DIR, `${id}.json`);
-  const tmp = `${fp}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, fp);
-  return record;
+  return writeHandoffRecord(record);
 }
 
 export function readHandoffRecord(id) {
@@ -248,7 +330,10 @@ export function readHandoffRecord(id) {
       title: String(raw.title || ''),
       summary: String(raw.summary || ''),
       diffSnippet: String(raw.diffSnippet || ''),
-      sourceId: String(raw.sourceId || ''),
+      sourceId: String(raw.sourceId || raw.fromId || ''),
+      fromId: String(raw.fromId || raw.sourceId || ''),
+      fromKind: String(raw.fromKind || ''),
+      fromUrl: String(raw.fromUrl || ''),
       createdAt: String(raw.createdAt || ''),
     };
   } catch {

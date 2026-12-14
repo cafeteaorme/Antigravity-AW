@@ -2,7 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { getSharedPinnedWorkspaces, syncSharedPinnedWorkspaces } from './workbench-bridge.mjs';
+import { promisify } from 'node:util';
+import {
+  readSharedSyncFields,
+  writeSharedPinnedWorkspaces,
+  writeSharedBarkConfig,
+} from './workbench-bridge.mjs';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 export const CONFIG_DIR = process.env.AGY_LAN_CONFIG_DIR
   ? path.resolve(process.env.AGY_LAN_CONFIG_DIR)
@@ -21,8 +28,30 @@ const DEFAULT_PORT = Number(process.env.AGY_LAN_PORT || 8787);
 const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 1 year (365 days) one-time device login
 const MAX_LOGIN_FAILS = 6;
 const LOCKOUT_MS = 30 * 1000;
+const MAX_LOGIN_ATTEMPT_ENTRIES = 500;
+const GLOBAL_LOGIN_WINDOW_MS = 60 * 1000;
+const GLOBAL_MAX_LOGIN_FAILS = 30;
 
-const loginAttempts = new Map(); // ip -> { count, until }
+const loginAttempts = new Map(); // ip -> { count, until, lastAt }
+const globalLoginFailTimes = [];
+
+// Mtime-validated in-memory caches (Tier S Perf: eliminates per-request sync disk reads)
+const configCache = { mtimeMs: 0, size: 0, data: null, lastCorruptMtimeMs: 0 };
+const sessionsCache = { mtimeMs: 0, size: 0, data: null };
+const handoffLinksCache = { mtimeMs: 0, size: 0, data: null };
+
+function updateCacheStat(file, cache, data) {
+  try {
+    const st = fs.statSync(file);
+    cache.mtimeMs = st.mtimeMs;
+    cache.size = st.size;
+    cache.data = data;
+  } catch {
+    cache.mtimeMs = 0;
+    cache.size = 0;
+    cache.data = data;
+  }
+}
 
 function ensureDir(dir, mode = 0o700) {
   if (!fs.existsSync(dir)) {
@@ -43,6 +72,14 @@ export function verifyPinHash(pin, salt, expectedHash) {
   return crypto.timingSafeEqual(computed, expected);
 }
 
+export async function verifyPinHashAsync(pin, salt, expectedHash) {
+  if (!pin || !salt || !expectedHash) return false;
+  const computed = await scryptAsync(String(pin), salt, 64);
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (computed.length !== expected.length) return false;
+  return crypto.timingSafeEqual(computed, expected);
+}
+
 function readJsonSafe(file, fallback) {
   try {
     if (!fs.existsSync(file)) return fallback;
@@ -54,7 +91,7 @@ function readJsonSafe(file, fallback) {
 
 function writeJsonAtomic(file, data, mode = 0o600) {
   ensureDir(path.dirname(file), 0o700);
-  const tmp = `${file}.${process.pid}.tmp`;
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode });
   fs.renameSync(tmp, file);
 }
@@ -68,56 +105,103 @@ export function initConfig(initialPin = null) {
     fs.writeFileSync(BRIDGE_TOKEN_FILE, token + '\n', { mode: 0o600 });
   }
 
-  let cfg = readJsonSafe(CONFIG_FILE, null);
-  if (!cfg) {
-    const providedPin = initialPin || process.env.AGY_LAN_INIT_PIN;
-    const pin = providedPin || String(crypto.randomInt(100000, 999999));
-    if (!providedPin) {
-      console.log(`[antigravity-lan] 首次初始化，已生成随机初始访问口令: ${pin}（后续可通过网页设置或 agy-lan reset-pin 修改）`);
+  let st = null;
+  let missing = false;
+  try {
+    st = fs.statSync(CONFIG_FILE);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      missing = true;
+    } else if (configCache.data) {
+      return configCache.data;
+    } else {
+      throw err;
     }
-    const { salt, hash } = hashPin(pin);
-    const docsDir = path.join(os.homedir(), 'Documents');
-    const defaultCwd = fs.existsSync(docsDir) ? docsDir : os.homedir();
-    cfg = {
-      version: 1,
-      port: DEFAULT_PORT,
-      host: '0.0.0.0',
-      pinSalt: salt,
-      pinHash: hash,
-      defaultCwd,
-      defaultMode: 'auto',
-      autoApprovePermissions: true,
-      showDispatchButton: false,
-      newSessionRoute: 'auto',
-      desktopSendMode: 'handoff',
-      runningSendPolicy: 'queue',
-      defaultModel: 'gemini-4-neon',
-      defaultThoughtLevel: 'high',
-      quickPhrases: ['继续', '总结当前进度', '运行测试验证', '详细展开说明'],
-      peerWorkbenchUrl: '',
-      publicBaseUrl: '',
-      pinnedWorkspaces: [
-        ...(fs.existsSync(docsDir) ? [{ name: 'Documents', path: docsDir }] : []),
-        { name: 'Home', path: os.homedir() },
-      ],
-      recentWorkspaces: [],
-      bark: {
-        enabled: false,
-        url: '',
-        notifyOnComplete: true,
-        notifyOnPermission: true,
-        sound: 'bell',
-      },
-      customPrompts: [
-        { label: '项目巡检', text: '快速检查当前工作区 git status 和最近改动，给我一份简明摘要。' },
-        { label: '只读分析', text: '先只读分析当前目录结构与核心文件，不要修改任何文件，给出架构说明。' },
-        { label: '测试验证', text: '运行项目测试或校验脚本，定位所有失败项并汇总原因。' },
-        { label: '压缩上下文', text: '/compact' },
-      ],
-      createdAt: new Date().toISOString(),
-    };
-    writeJsonAtomic(CONFIG_FILE, cfg, 0o600);
   }
+
+  if (!missing && st) {
+    if (configCache.data && configCache.mtimeMs === st.mtimeMs && configCache.size === st.size) {
+      return configCache.data;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('config.json root must be a JSON object');
+      }
+      configCache.mtimeMs = st.mtimeMs;
+      configCache.size = st.size;
+      configCache.data = parsed;
+      return parsed;
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        missing = true;
+      } else {
+        // NEVER overwrite existing config.json on parse/read error! Back up corrupt file cleanly.
+        if (configCache.lastCorruptMtimeMs !== st.mtimeMs) {
+          configCache.lastCorruptMtimeMs = st.mtimeMs;
+          try {
+            const backupPath = `${CONFIG_FILE}.corrupt.${Date.now()}`;
+            fs.copyFileSync(CONFIG_FILE, backupPath);
+            console.error(`[antigravity-lan] config.json 解析失败，已备份至 ${backupPath}: ${err?.message || err}`);
+          } catch {}
+        }
+        if (configCache.data) {
+          return configCache.data;
+        }
+        throw new Error(`配置文件损坏且无可用内存缓存，已保留原文件未覆盖：${err?.message || err}`);
+      }
+    }
+  }
+
+  // Only initialize defaults when config.json genuinely does not exist (ENOENT)
+  const providedPin = initialPin || process.env.AGY_LAN_INIT_PIN;
+  const pin = providedPin || String(crypto.randomInt(100000, 1000000));
+  if (!providedPin) {
+    console.log(`[antigravity-lan] 首次初始化，已生成随机初始访问口令: ${pin}（后续可通过网页设置或 agy-lan reset-pin 修改）`);
+  }
+  const { salt, hash } = hashPin(pin);
+  const docsDir = path.join(os.homedir(), 'Documents');
+  const defaultCwd = fs.existsSync(docsDir) ? docsDir : os.homedir();
+  const cfg = {
+    version: 1,
+    port: DEFAULT_PORT,
+    host: '0.0.0.0',
+    pinSalt: salt,
+    pinHash: hash,
+    defaultCwd,
+    defaultMode: 'auto',
+    autoApprovePermissions: true,
+    showDispatchButton: false,
+    newSessionRoute: 'auto',
+    desktopSendMode: 'handoff',
+    runningSendPolicy: 'queue',
+    defaultModel: 'gemini-4-neon',
+    defaultThoughtLevel: 'high',
+    quickPhrases: ['继续', '总结当前进度', '运行测试验证', '详细展开说明'],
+    peerWorkbenchUrl: '',
+    publicBaseUrl: '',
+    pinnedWorkspaces: [
+      ...(fs.existsSync(docsDir) ? [{ name: 'Documents', path: docsDir }] : []),
+      { name: 'Home', path: os.homedir() },
+    ],
+    recentWorkspaces: [],
+    bark: {
+      enabled: false,
+      url: '',
+      notifyOnComplete: true,
+      notifyOnPermission: true,
+      sound: 'bell',
+    },
+    customPrompts: [
+      { label: '项目巡检', text: '快速检查当前工作区 git status 和最近改动，给我一份简明摘要。' },
+      { label: '只读分析', text: '先只读分析当前目录结构与核心文件，不要修改任何文件，给出架构说明。' },
+      { label: '测试验证', text: '运行项目测试或校验脚本，定位所有失败项并汇总原因。' },
+      { label: '压缩上下文', text: '/compact' },
+    ],
+    createdAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(CONFIG_FILE, cfg, 0o600);
+  updateCacheStat(CONFIG_FILE, configCache, cfg);
   return cfg;
 }
 
@@ -127,10 +211,21 @@ export function getConfig() {
 
 export function saveConfig(patch) {
   const cfg = getConfig();
+  const nowIso = new Date().toISOString();
   const next = { ...cfg, ...patch };
-  writeJsonAtomic(CONFIG_FILE, next, 0o600);
   if (Array.isArray(patch?.pinnedWorkspaces)) {
-    syncSharedPinnedWorkspaces(patch.pinnedWorkspaces);
+    next.pinnedWorkspacesUpdatedAt = patch.pinnedWorkspacesUpdatedAt || nowIso;
+  }
+  if (patch?.bark && typeof patch.bark === 'object') {
+    next.barkUpdatedAt = patch.barkUpdatedAt || nowIso;
+  }
+  writeJsonAtomic(CONFIG_FILE, next, 0o600);
+  updateCacheStat(CONFIG_FILE, configCache, next);
+  if (Array.isArray(patch?.pinnedWorkspaces)) {
+    writeSharedPinnedWorkspaces(next.pinnedWorkspaces, next.pinnedWorkspacesUpdatedAt);
+  }
+  if (patch?.bark && typeof patch.bark === 'object') {
+    writeSharedBarkConfig(next.bark, next.barkUpdatedAt);
   }
   return next;
 }
@@ -164,8 +259,24 @@ export function setPin(newPin) {
 
 export function getPublicConfig() {
   const cfg = getConfig();
+  const shared = readSharedSyncFields();
+
+  const localWsTs = Date.parse(cfg.pinnedWorkspacesUpdatedAt || '') || 0;
+  const sharedWsTs = Date.parse(shared.pinnedWorkspacesUpdatedAt || '') || 0;
+  const effectivePinnedWorkspaces = Array.isArray(shared.pinnedWorkspaces) && sharedWsTs > localWsTs
+    ? shared.pinnedWorkspaces
+    : (!localWsTs && Array.isArray(shared.pinnedWorkspaces)
+      ? mergePinnedWorkspaces(cfg.pinnedWorkspaces || [], shared.pinnedWorkspaces)
+      : (cfg.pinnedWorkspaces || []));
+
+  const localBarkTs = Date.parse(cfg.barkUpdatedAt || '') || 0;
+  const sharedBarkTs = Date.parse(shared.barkUpdatedAt || '') || 0;
+  const mergedBark = (shared.bark && sharedBarkTs > localBarkTs)
+    ? { ...(cfg.bark || {}), ...shared.bark }
+    : (cfg.bark || {});
+
   return {
-    port: cfg.port,
+    port: Number(process.env.AGY_LAN_PORT || cfg.port || 8787),
     defaultCwd: cfg.defaultCwd,
     defaultMode: cfg.defaultMode || 'auto',
     autoApprovePermissions: cfg.autoApprovePermissions !== false,
@@ -177,15 +288,15 @@ export function getPublicConfig() {
     defaultThoughtLevel: cfg.defaultThoughtLevel,
     peerWorkbenchUrl: String(cfg.peerWorkbenchUrl || '').trim(),
     publicBaseUrl: String(cfg.publicBaseUrl || '').trim(),
-    pinnedWorkspaces: mergePinnedWorkspaces(cfg.pinnedWorkspaces || [], getSharedPinnedWorkspaces()),
+    pinnedWorkspaces: effectivePinnedWorkspaces,
     recentWorkspaces: cfg.recentWorkspaces || [],
     quickPhrases: cfg.quickPhrases || ['继续', '总结当前进度', '运行测试验证', '详细展开说明'],
     bark: {
-      enabled: Boolean(cfg.bark?.enabled),
-      url: cfg.bark?.url || '',
-      notifyOnComplete: cfg.bark?.notifyOnComplete !== false,
-      notifyOnPermission: cfg.bark?.notifyOnPermission !== false,
-      sound: cfg.bark?.sound || 'bell',
+      enabled: Boolean(mergedBark?.enabled),
+      url: mergedBark?.url || '',
+      notifyOnComplete: mergedBark?.notifyOnComplete !== false,
+      notifyOnPermission: mergedBark?.notifyOnPermission !== false,
+      sound: mergedBark?.sound || 'bell',
     },
     customPrompts: cfg.customPrompts || [],
   };
@@ -275,27 +386,49 @@ export function syncAnnotationsFromService(metaMap) {
 // --- Persistent Handoff Link Map (desktopConvId <-> lanSessionId) ---
 
 export function loadHandoffLinks() {
-  const data = readJsonSafe(HANDOFF_LINKS_FILE, null);
-  if (!data || typeof data !== 'object') {
+  try {
+    const st = fs.statSync(HANDOFF_LINKS_FILE);
+    if (handoffLinksCache.data && handoffLinksCache.mtimeMs === st.mtimeMs && handoffLinksCache.size === st.size) {
+      return {
+        desktopToLan: { ...handoffLinksCache.data.desktopToLan },
+        lanToDesktop: { ...handoffLinksCache.data.lanToDesktop },
+      };
+    }
+    const raw = JSON.parse(fs.readFileSync(HANDOFF_LINKS_FILE, 'utf8'));
+    const normalized = raw && typeof raw === 'object'
+      ? { desktopToLan: raw.desktopToLan || {}, lanToDesktop: raw.lanToDesktop || {} }
+      : { desktopToLan: {}, lanToDesktop: {} };
+    handoffLinksCache.mtimeMs = st.mtimeMs;
+    handoffLinksCache.size = st.size;
+    handoffLinksCache.data = normalized;
+    return {
+      desktopToLan: { ...normalized.desktopToLan },
+      lanToDesktop: { ...normalized.lanToDesktop },
+    };
+  } catch {
+    handoffLinksCache.mtimeMs = 0;
+    handoffLinksCache.size = 0;
+    handoffLinksCache.data = null;
     return { desktopToLan: {}, lanToDesktop: {} };
   }
-  return {
-    desktopToLan: data.desktopToLan || {},
-    lanToDesktop: data.lanToDesktop || {},
-  };
 }
 
 export function setHandoffLink(desktopId, lanSessionId) {
   if (!desktopId || !lanSessionId) return;
   const links = loadHandoffLinks();
-  // Clean up any previous link for this desktopId
+  // Clean up any previous bidirectional links
   const prevLan = links.desktopToLan[desktopId];
   if (prevLan && prevLan !== lanSessionId) {
     delete links.lanToDesktop[prevLan];
   }
+  const prevDesktop = links.lanToDesktop[lanSessionId];
+  if (prevDesktop && prevDesktop !== desktopId) {
+    delete links.desktopToLan[prevDesktop];
+  }
   links.desktopToLan[desktopId] = lanSessionId;
   links.lanToDesktop[lanSessionId] = desktopId;
   writeJsonAtomic(HANDOFF_LINKS_FILE, links, 0o600);
+  updateCacheStat(HANDOFF_LINKS_FILE, handoffLinksCache, links);
 }
 
 export function getLinkedLanSession(desktopId) {
@@ -384,46 +517,83 @@ export function deleteBtwThreadEntry(targetKind, targetId, btwId = '') {
 
 function loadAuthSessions() {
   const now = Date.now();
-  const list = readJsonSafe(SESSIONS_FILE, []);
-  return list.filter((s) => s && s.expiresAt > now);
+  let list = null;
+  try {
+    const st = fs.statSync(SESSIONS_FILE);
+    if (sessionsCache.data && sessionsCache.mtimeMs === st.mtimeMs && sessionsCache.size === st.size) {
+      list = sessionsCache.data;
+    } else {
+      const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
+      list = Array.isArray(parsed) ? parsed : [];
+      sessionsCache.mtimeMs = st.mtimeMs;
+      sessionsCache.size = st.size;
+      sessionsCache.data = list;
+    }
+  } catch {
+    sessionsCache.mtimeMs = 0;
+    sessionsCache.size = 0;
+    sessionsCache.data = null;
+    list = [];
+  }
+  if (!Array.isArray(list)) return [];
+  return list.filter((s) => s && s.expiresAt > now).map((s) => ({ ...s }));
 }
 
 function persistAuthSessions(list) {
-  writeJsonAtomic(SESSIONS_FILE, list, 0o600);
+  const safeList = Array.isArray(list) ? list : [];
+  writeJsonAtomic(SESSIONS_FILE, safeList, 0o600);
+  updateCacheStat(SESSIONS_FILE, sessionsCache, safeList);
+}
+
+function pruneLoginRateLimits(now = Date.now()) {
+  while (globalLoginFailTimes.length > 0 && now - globalLoginFailTimes[0] > GLOBAL_LOGIN_WINDOW_MS) {
+    globalLoginFailTimes.shift();
+  }
+  for (const [k, entry] of loginAttempts.entries()) {
+    if ((entry.until && now >= entry.until) || (entry.lastAt && now - entry.lastAt > 15 * 60 * 1000)) {
+      loginAttempts.delete(k);
+    }
+  }
+  while (loginAttempts.size >= MAX_LOGIN_ATTEMPT_ENTRIES) {
+    const oldestKey = loginAttempts.keys().next().value;
+    if (oldestKey === undefined) break;
+    loginAttempts.delete(oldestKey);
+  }
 }
 
 export function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  pruneLoginRateLimits(now);
+  if (globalLoginFailTimes.length >= GLOBAL_MAX_LOGIN_FAILS) {
+    const oldest = globalLoginFailTimes[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + GLOBAL_LOGIN_WINDOW_MS - now) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
   const key = ip || 'unknown';
   const entry = loginAttempts.get(key);
   if (!entry) return { allowed: true };
-  if (entry.until && Date.now() < entry.until) {
-    return { allowed: false, retryAfterSec: Math.ceil((entry.until - Date.now()) / 1000) };
-  }
-  if (entry.until && Date.now() >= entry.until) {
-    loginAttempts.delete(key);
+  if (entry.until && now < entry.until) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.until - now) / 1000) };
   }
   return { allowed: true };
 }
 
-export function verifyLogin(pin, ip, userAgent) {
-  const rate = checkLoginRateLimit(ip);
-  if (!rate.allowed) {
-    return { ok: false, status: 429, error: `尝试次数过多，请 ${rate.retryAfterSec} 秒后重试` };
+function recordLoginFailure(ip) {
+  const now = Date.now();
+  pruneLoginRateLimits(now);
+  globalLoginFailTimes.push(now);
+  const key = ip || 'unknown';
+  const cur = loginAttempts.get(key) || { count: 0, until: 0, lastAt: now };
+  cur.count += 1;
+  cur.lastAt = now;
+  if (cur.count >= MAX_LOGIN_FAILS) {
+    cur.until = now + LOCKOUT_MS;
+    cur.count = 0;
   }
-  const cfg = getConfig();
-  const valid = verifyPinHash(pin, cfg.pinSalt, cfg.pinHash);
-  if (!valid) {
-    const key = ip || 'unknown';
-    const cur = loginAttempts.get(key) || { count: 0, until: 0 };
-    cur.count += 1;
-    if (cur.count >= MAX_LOGIN_FAILS) {
-      cur.until = Date.now() + LOCKOUT_MS;
-      cur.count = 0;
-    }
-    loginAttempts.set(key, cur);
-    return { ok: false, status: 401, error: '口令错误，请重新输入' };
-  }
+  loginAttempts.set(key, cur);
+}
 
+function issueAuthSession(ip, userAgent) {
   loginAttempts.delete(ip || 'unknown');
   const token = crypto.randomBytes(32).toString('hex');
   const id = crypto.randomBytes(8).toString('hex');
@@ -442,6 +612,34 @@ export function verifyLogin(pin, ip, userAgent) {
   sessions.push(session);
   persistAuthSessions(sessions);
   return { ok: true, token, session };
+}
+
+export function verifyLogin(pin, ip, userAgent) {
+  const rate = checkLoginRateLimit(ip);
+  if (!rate.allowed) {
+    return { ok: false, status: 429, error: `尝试次数过多，请 ${rate.retryAfterSec} 秒后重试` };
+  }
+  const cfg = getConfig();
+  const valid = verifyPinHash(pin, cfg.pinSalt, cfg.pinHash);
+  if (!valid) {
+    recordLoginFailure(ip);
+    return { ok: false, status: 401, error: '口令错误，请重新输入' };
+  }
+  return issueAuthSession(ip, userAgent);
+}
+
+export async function verifyLoginAsync(pin, ip, userAgent) {
+  const rate = checkLoginRateLimit(ip);
+  if (!rate.allowed) {
+    return { ok: false, status: 429, error: `尝试次数过多，请 ${rate.retryAfterSec} 秒后重试` };
+  }
+  const cfg = getConfig();
+  const valid = await verifyPinHashAsync(pin, cfg.pinSalt, cfg.pinHash);
+  if (!valid) {
+    recordLoginFailure(ip);
+    return { ok: false, status: 401, error: '口令错误，请重新输入' };
+  }
+  return issueAuthSession(ip, userAgent);
 }
 
 export function validateSessionToken(token) {

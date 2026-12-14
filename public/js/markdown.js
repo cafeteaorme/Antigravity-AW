@@ -95,7 +95,7 @@ export function highlightCode(rawCode, langRaw = '') {
 
   if (lang === 'css' || lang === 'scss') {
     return escaped.replace(
-      /(\/\*[\s\S]*?\*\/)|(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;)|(--[a-zA-Z0-9-]+)|(#[0-9a-fA-F]{3,8}\b)|(\b\d+(?:\.\d+)?(?:px|rem|em|%|dvh|vh|vw|ms|s|deg)\b)|(@[a-zA-Z-]+)/g,
+      /(\/\*[\s\S]*?\*\/)|(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;)|(--[a-zA-Z0-9-]+)|((?<!&)#[0-9a-fA-F]{3,8}\b)|(\b\d+(?:\.\d+)?(?:px|rem|em|%|dvh|vh|vw|ms|s|deg)\b)|(@[a-zA-Z-]+)/g,
       (m, comment, str, cssVar, hex, num, atRule) => {
         if (comment) return `<span class="tok-comment">${comment}</span>`;
         if (str) return `<span class="tok-str">${str}</span>`;
@@ -113,14 +113,15 @@ export function highlightCode(rawCode, langRaw = '') {
   }
 
   // General-purpose highlighter (JS/TS/Python/Swift/Bash/SQL/Go/Rust/Java)
+  // Match strings before comments and guard `#` with `(?<!&)` so HTML entity `&#39;` is never misread as a `#` comment.
   const isHashComment = /^(py|python|sh|bash|zsh|shell|yaml|yml|toml|ruby|rb)$/.test(lang);
   const tokenRe = isHashComment
-    ? /(#[^\n]*)|(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&]|&(?!#39;))*?&#39;|`[^`]*?`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)(\s*\()?/g
-    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&]|&(?!#39;))*?&#39;|`[^`]*?`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)(\s*\()?/g;
+    ? /(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&]|&(?!#39;))*?&#39;|`[^`]*?`)|((?<!&)#[^\n]*)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)(\s*\()?/g
+    : /(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&]|&(?!#39;))*?&#39;|`[^`]*?`)|(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)(\s*\()?/g;
 
-  return escaped.replace(tokenRe, (m, comment, str, num, ident, callParen) => {
-    if (comment) return `<span class="tok-comment">${comment}</span>`;
+  return escaped.replace(tokenRe, (m, str, comment, num, ident, callParen) => {
     if (str) return `<span class="tok-str">${str}</span>`;
+    if (comment) return `<span class="tok-comment">${comment}</span>`;
     if (num) return `<span class="tok-num">${num}</span>`;
     if (ident) {
       if (CODE_KEYWORDS.has(ident)) return `<span class="tok-kw">${ident}</span>${callParen || ''}`;
@@ -139,12 +140,26 @@ function buildCodeBlockHtml(lang, code, idx, streaming = false) {
   return `<div class="md-code-wrap${streaming ? ' is-streaming' : ''}"><div class="md-code-head"><span class="md-code-lang">${safeLang}${streaming ? ' · 生成中' : ''}</span><button type="button" class="md-copy-btn" data-copy-code="${idx}">复制</button></div><pre><code class="lang-${safeLang}">${highlighted}</code></pre></div>`;
 }
 
-const LOCAL_FILE_LINK_RE = new RegExp('\\[([^\\]]+)\\]\\((?:&lt;)?(' + 'fi' + 'le://' + '[^\\s)&]+|(?:~\\/|\\/(?:U[s]ers|home)\\/)[^)&\\n]+?)(?:&gt;)?\\)', 'g');
-const MD_IMAGE_RE = /!\[([^\]]*)\]\((?:&lt;)?([^)\n]+?)(?:&gt;)?\)/g;
+const FILE_SCHEME = 'fi' + 'le://';
+const LOCAL_ROOT_PREFIX_SRC = '(?:~\\/|\\/(?:U[s]ers|home|tmp|private\\/tmp|var\\/folders|Volumes)\\/)';
+const LOCAL_FILE_LINK_RE = new RegExp(
+  '\\[([^\\]]+)\\]\\((?:&lt;((?:' + FILE_SCHEME + '|' + LOCAL_ROOT_PREFIX_SRC + ')(?:(?!&gt;)[^)\\n])+?)&gt;|((?:' + FILE_SCHEME + '(?:(?!&gt;)[^\\s)\\n])+?|' + LOCAL_ROOT_PREFIX_SRC + '(?:(?!&gt;)[^)\\n])+?)))\\)',
+  'g',
+);
+const BARE_FILE_AUTOLINK_RE = new RegExp('&lt;(' + FILE_SCHEME + '(?:(?!&gt;)[^\\n])+?)&gt;', 'g');
+const MD_IMAGE_RE = /!\[([^\]]*)\]\(([^)\n]+?)\)/g;
 const CONV_LINK_RE = /\[([^\]]+)\]\(conversation:\/\/([a-zA-Z0-9_-]{6,80})\)/g;
-const INLINE_LOCAL_PATH_RE = /^(?:~\/|\/(?:U[s]ers|home)\/)[^\s"'<>|*?`]+$/;
+const INLINE_LOCAL_PATH_RE = /^(?:~\/|\/(?:U[s]ers|home|tmp|private\/tmp|var\/folders|Volumes)\/)[^\s"'<>|*?`]+$/;
+const LOCAL_PATH_PREFIX_RE = /^(?:~\/|\/(?:U[s]ers|home|tmp|private\/tmp|var\/folders|Volumes)\/)/;
 const LOCAL_HTTP_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(?::\d{1,5})?(?:\/[^\s)]*)?$/i;
 const BARE_LOCAL_HTTP_RE = /(^|[\s(>（【])(https?:\/\/(?:localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d{1,5}(?:\/[^\s<>)\]"'，。；！？、）]*)?)/gi;
+
+function unescapeBasicEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"');
+}
 
 function encodeLocalBrowsePath(rawLocalPath) {
   let clean = String(rawLocalPath || '').trim();
@@ -192,8 +207,7 @@ function buildLocalFileChipHtml(labelHtml, cleanPath, lineStart, lineEnd, extraC
   return `<button type="button" class="${cls}" data-local-file="${escapeHtml(cleanPath)}"${lineAttrs} title="点击打开电脑本地文件：${escapeHtml(cleanPath)}">${ico('fileText', 'ico-xs')}<span>${labelHtml}</span>${lineBadge}</button>`;
 }
 
-function renderInline(raw) {
-  const tokens = [];
+function renderInlineImpl(raw, tokens = [], depth = 0) {
   const stash = (html) => {
     const id = tokens.length;
     tokens.push(html);
@@ -201,6 +215,10 @@ function renderInline(raw) {
   };
 
   let src = String(raw ?? '');
+  if (depth === 0) {
+    // Strip NUL bytes at top-level entry to prevent sentinel injection
+    src = src.replace(/\u0000/g, '');
+  }
 
   // 1. Protect inline code first (upgrade clear local file paths into clickable file chips)
   src = src.replace(/`([^`\n]+)`/g, (_, code) => {
@@ -215,52 +233,72 @@ function renderInline(raw) {
   });
 
   // 2. Whitelisted safe rich-text coloring & semantic tags before HTML escaping
-  src = src.replace(/<span\s+style=(["'])(.*?)\1\s*>([\s\S]*?)<\/span>/gi, (_, _q, style, inner) => {
-    const safeStyle = sanitizeInlineStyle(style);
-    if (!safeStyle) return inner;
-    return stash(`<span class="md-colored" style="${safeStyle}">${renderInline(inner)}</span>`);
-  });
-  src = src.replace(/<font\s+color=(["']?)([^"'>\s]+)\1\s*>([\s\S]*?)<\/font>/gi, (_, _q, color, inner) => {
-    const safeColor = sanitizeCssColor(color);
-    if (!safeColor) return inner;
-    return stash(`<span class="md-colored" style="color:${safeColor}">${renderInline(inner)}</span>`);
-  });
-  src = src.replace(/<mark>([\s\S]*?)<\/mark>/gi, (_, inner) => stash(`<mark class="md-mark">${renderInline(inner)}</mark>`));
-  src = src.replace(/<kbd>([\s\S]*?)<\/kbd>/gi, (_, inner) => stash(`<kbd class="md-kbd">${escapeHtml(inner)}</kbd>`));
-  src = src.replace(/<u>([\s\S]*?)<\/u>/gi, (_, inner) => stash(`<span class="md-underline">${renderInline(inner)}</span>`));
-  src = src.replace(/<sup>([\s\S]*?)<\/sup>/gi, (_, inner) => stash(`<sup>${escapeHtml(inner)}</sup>`));
-  src = src.replace(/<sub>([\s\S]*?)<\/sub>/gi, (_, inner) => stash(`<sub>${escapeHtml(inner)}</sub>`));
+  if (depth < 6) {
+    src = src.replace(/<span\s+style=(["'])(.*?)\1\s*>([\s\S]*?)<\/span>/gi, (_, _q, style, inner) => {
+      const safeStyle = sanitizeInlineStyle(style);
+      if (!safeStyle) return inner;
+      return stash(`<span class="md-colored" style="${safeStyle}">${renderInlineImpl(inner, tokens, depth + 1)}</span>`);
+    });
+    src = src.replace(/<font\s+color=(["']?)([^"'>\s]+)\1\s*>([\s\S]*?)<\/font>/gi, (_, _q, color, inner) => {
+      const safeColor = sanitizeCssColor(color);
+      if (!safeColor) return inner;
+      return stash(`<span class="md-colored" style="color:${safeColor}">${renderInlineImpl(inner, tokens, depth + 1)}</span>`);
+    });
+    src = src.replace(/<mark>([\s\S]*?)<\/mark>/gi, (_, inner) => stash(`<mark class="md-mark">${renderInlineImpl(inner, tokens, depth + 1)}</mark>`));
+    src = src.replace(/<kbd>([\s\S]*?)<\/kbd>/gi, (_, inner) => stash(`<kbd class="md-kbd">${escapeHtml(inner)}</kbd>`));
+    src = src.replace(/<u>([\s\S]*?)<\/u>/gi, (_, inner) => stash(`<span class="md-underline">${renderInlineImpl(inner, tokens, depth + 1)}</span>`));
+    src = src.replace(/<sup>([\s\S]*?)<\/sup>/gi, (_, inner) => stash(`<sup>${escapeHtml(inner)}</sup>`));
+    src = src.replace(/<sub>([\s\S]*?)<\/sub>/gi, (_, inner) => stash(`<sub>${escapeHtml(inner)}</sub>`));
+  }
 
   // 3. Escape remaining raw HTML
   let s = escapeHtml(src);
 
-  // 3b. Markdown images ![alt](url or local path) — render local images via same-origin browse route + lightbox
-  s = s.replace(MD_IMAGE_RE, (_, alt, rawTarget) => {
-    const unescaped = String(rawTarget || '').replace(/&amp;/g, '&').trim();
-    const fileScheme = 'fi' + 'le://';
+  // 3b. Markdown images ![alt](url or local path "optional title") — render local images via same-origin browse route + lightbox
+  s = s.replace(MD_IMAGE_RE, (full, alt, rawTarget) => {
+    let target = String(rawTarget || '').trim();
+    // Strip optional Markdown image title ("title" or 'title')
+    target = target.replace(/\s+(?:&quot;[^&]*(?:&(?!quot;)[^&]*)*&quot;|&#39;[^&]*(?:&(?!#39;)[^&]*)*&#39;)\s*$/, '').trim();
+    if (target.startsWith('&lt;') && target.endsWith('&gt;')) {
+      target = target.slice(4, -4).trim();
+    }
+    const unescaped = unescapeBasicEntities(target);
     let srcUrl = '';
-    if (unescaped.startsWith(fileScheme) || INLINE_LOCAL_PATH_RE.test(unescaped) || /^(?:~\/|\/(?:U[s]ers|home)\/)/.test(unescaped)) {
+    if (unescaped.startsWith(FILE_SCHEME) || INLINE_LOCAL_PATH_RE.test(unescaped) || LOCAL_PATH_PREFIX_RE.test(unescaped)) {
       srcUrl = encodeLocalBrowsePath(unescaped);
     } else if (/^https?:\/\//i.test(unescaped) || unescaped.startsWith('api/')) {
       srcUrl = unescaped;
     } else {
-      return _;
+      return full;
     }
     const safeSrc = escapeHtml(srcUrl);
-    return stash(`<span class="md-inline-img-wrap"><img class="md-inline-img" src="${safeSrc}" alt="${alt}" data-lightbox="${safeSrc}" loading="lazy" />${alt ? `<span class="md-inline-img-cap">${alt}</span>` : ''}</span>`);
+    return stash(`<span class="md-inline-img-wrap"><img class="md-inline-img" src="${safeSrc}" alt="${alt}" data-lightbox="${safeSrc}" data-action="lightbox" data-src="${safeSrc}" loading="lazy" />${alt ? `<span class="md-inline-img-cap">${alt}</span>` : ''}</span>`);
   });
 
   // 4. Local workspace URI / absolute path links rendered as clickable file chips
-  s = s.replace(LOCAL_FILE_LINK_RE, (_, label, rawUri) => {
-    const fileScheme = 'fi' + 'le://';
-    const rawUnescaped = String(rawUri || '').replace(/&amp;/g, '&').trim();
-    let decoded = rawUnescaped.startsWith(fileScheme) ? rawUnescaped.slice(fileScheme.length) : rawUnescaped;
+  s = s.replace(LOCAL_FILE_LINK_RE, (_, label, angleUri, plainUri) => {
+    const rawUnescaped = unescapeBasicEntities(String(angleUri || plainUri || '').trim());
+    let decoded = rawUnescaped.startsWith(FILE_SCHEME) ? rawUnescaped.slice(FILE_SCHEME.length) : rawUnescaped;
     try {
       decoded = decodeURIComponent(decoded);
     } catch {
       // keep raw
     }
     const { clean, lineStart, lineEnd } = parseLocalPathAndLines(decoded);
+    return stash(buildLocalFileChipHtml(label, clean, lineStart, lineEnd));
+  });
+
+  // 4a. Bare angle-bracket local-file autolinks (including paths with spaces)
+  s = s.replace(BARE_FILE_AUTOLINK_RE, (_, rawUri) => {
+    const rawUnescaped = unescapeBasicEntities(String(rawUri || '').trim());
+    let decoded = rawUnescaped.startsWith(FILE_SCHEME) ? rawUnescaped.slice(FILE_SCHEME.length) : rawUnescaped;
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      // keep raw
+    }
+    const { clean, lineStart, lineEnd } = parseLocalPathAndLines(decoded);
+    const label = escapeHtml(clean.split('/').filter(Boolean).pop() || clean);
     return stash(buildLocalFileChipHtml(label, clean, lineStart, lineEnd));
   });
 
@@ -271,7 +309,7 @@ function renderInline(raw) {
 
   // 5. Standard web / relative links [label](url) — detect local/LAN HTTP previews for smart routing
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, (_, label, url) => {
-    const rawHref = url.replace(/&amp;/g, '&');
+    const rawHref = unescapeBasicEntities(url);
     if (LOCAL_HTTP_URL_RE.test(rawHref)) {
       return stash(`<a class="md-local-http-link" href="${url}" data-local-http-url="${url}" target="_blank" rel="noopener noreferrer">${label}<span class="md-link-route-tag">本机服务</span></a>`);
     }
@@ -292,9 +330,19 @@ function renderInline(raw) {
   s = s.replace(/(^|[^\w])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
   s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
 
-  // 8. Restore protected tokens
-  s = s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  // 8. Restore protected tokens only at top level (supports nested tokens cleanly)
+  if (depth === 0) {
+    let guard = 0;
+    while (/\u0000T\d+\u0000/.test(s) && guard < 10) {
+      s = s.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] ?? '');
+      guard += 1;
+    }
+  }
   return s;
+}
+
+function renderInline(raw) {
+  return renderInlineImpl(raw, [], 0);
 }
 
 const ALERT_META = {
@@ -325,7 +373,7 @@ function renderListItems(rawLines, ordered = false) {
 }
 
 export function renderMarkdown(md) {
-  const text = String(md ?? '').replace(/\r\n/g, '\n');
+  const text = String(md ?? '').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
   if (!text.trim()) return '';
 
   // Extract closed fenced code blocks first

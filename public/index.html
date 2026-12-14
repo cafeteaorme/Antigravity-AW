@@ -52,7 +52,7 @@
               <span class="brand-title">Antigravity AW</span>
               <span id="brandNewBadge" class="brand-new-badge hidden" aria-hidden="true">NEW</span>
             </button>
-            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.11.0</button>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.14.0</button>
           </div>
           <div class="brand-right-actions">
             <button id="dispatchDesktopBtn" type="button" class="icon-btn sidebar-compact-btn hidden" title="向桌面端派单"></button>
@@ -121,7 +121,7 @@
         <div class="topbar-controls">
           <div id="swarmViewToggle" class="topbar-swarm-toggle hidden"></div>
           <button id="activeTasksPill" type="button" class="pill-badge live hidden" title="查看进行中与待处理会话"></button>
-          <span id="connBadge" class="pill-badge hidden"><span class="dot"></span><span class="conn-label">连接中</span></span>
+          <span id="connBadge" class="pill-badge hidden" role="button" tabindex="0" title="长按或 Shift+点击查看连接与性能诊断"><span class="dot"></span><span class="conn-label">连接中</span></span>
           <div id="sessionMoreWrap" class="session-more-wrap hidden">
             <button id="sessionMoreBtn" type="button" class="icon-btn" aria-haspopup="menu" aria-expanded="false" title="会话更多操作"></button>
             <div id="sessionMoreMenu" class="session-more-menu hidden" role="menu" aria-label="当前会话操作"></div>
@@ -139,6 +139,9 @@
       <!-- Slim 1-Line Notice Banner for LAN-only sessions -> One-Click Sync to Desktop -->
       <section id="lanSyncBanner" class="lan-sync-banner hidden" aria-label="同步到桌面端提示"></section>
 
+      <!-- Large Session DOM Health Warning -->
+      <section id="domHealthBanner" class="dom-health-banner hidden" aria-label="会话性能提示"></section>
+
       <!-- In-Conversation Search Bar -->
       <div id="chatSearchBar" class="chat-search-bar hidden" role="search" aria-label="在当前对话中搜索">
         <span id="chatSearchIconSlot"></span>
@@ -149,14 +152,16 @@
         <button id="chatSearchClose" type="button" class="icon-btn btw-mini-btn" title="关闭搜索 (Esc)"></button>
       </div>
 
-      <!-- Chat / Swarm Canvas -->
-      <section id="chatScroll" class="chat-scroll">
-        <div id="chatInner" class="chat-inner"></div>
-      </section>
+      <!-- Chat / Swarm Canvas Stage Wrapper (anchors scrollBottomBtn above composer) -->
+      <div class="chat-stage-wrap">
+        <section id="chatScroll" class="chat-scroll">
+          <div id="chatInner" class="chat-inner"></div>
+        </section>
 
-      <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" title="回到底部">
-        <span class="unread-dot hidden" id="scrollUnreadDot"></span>
-      </button>
+        <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" title="回到底部">
+          <span class="unread-dot hidden" id="scrollUnreadDot"></span>
+        </button>
+      </div>
 
       <!-- Always-available Slim Composer -->
       <footer id="composerWrap" class="composer-wrap">
@@ -184,6 +189,7 @@
               <button id="composerExtrasBtn" type="button" class="icon-btn composer-bar-btn" aria-expanded="false" title="展开/收起指令、工具箱与模板"></button>
               <button id="photoBtn" type="button" class="icon-btn composer-bar-btn" title="相册或拍照发图"></button>
               <button id="fileBtn" type="button" class="icon-btn composer-bar-btn" title="附加文件"></button>
+              <button id="voiceDictateBtn" type="button" class="icon-btn composer-bar-btn hidden" title="语音速记输入" aria-label="语音速记输入" aria-pressed="false"></button>
               <button id="btwOpenBtn" type="button" class="icon-btn composer-bar-btn btw-trigger-btn" title="打开本会话旁路提问"></button>
             </div>
             <span class="composer-quick-sep" aria-hidden="true"></span>

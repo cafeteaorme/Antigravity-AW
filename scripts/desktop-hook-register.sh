@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # 官方 Antigravity Hook 桥接脚本：桌面端会话运行时静默向本机 antigravity-lan 登记 ConversationService 地址
 # 支持 --silent 模式（Hook 挂载用，始终以 0 退出，绝不阻断 CLI 或桌面端）
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${HOME}/bin:${PATH:-/usr/bin:/bin}"
+
 SILENT=0
 if [[ "${1:-}" == "--silent" ]]; then
   SILENT=1
 fi
 
-CONFIG_FILE="$HOME/.config/antigravity-lan/config.json"
-TOKEN_FILE="$HOME/.config/antigravity-lan/bridge.token"
+CONFIG_DIR="${AGY_LAN_CONFIG_DIR:-$HOME/.config/antigravity-lan}"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+TOKEN_FILE="${CONFIG_DIR}/bridge.token"
 
 if [[ -z "${ANTIGRAVITY_LS_ADDRESS:-}" || -z "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]; then
   [[ "$SILENT" == "1" ]] && exit 0
