@@ -139,11 +139,27 @@ function buildCodeBlockHtml(lang, code, idx, streaming = false) {
   return `<div class="md-code-wrap${streaming ? ' is-streaming' : ''}"><div class="md-code-head"><span class="md-code-lang">${safeLang}${streaming ? ' · 生成中' : ''}</span><button type="button" class="md-copy-btn" data-copy-code="${idx}">复制</button></div><pre><code class="lang-${safeLang}">${highlighted}</code></pre></div>`;
 }
 
-const LOCAL_FILE_LINK_RE = new RegExp('\\[([^\\]]+)\\]\\((' + 'fi' + 'le://' + '[^\\s)]+)\\)', 'g');
+const LOCAL_FILE_LINK_RE = new RegExp('\\[([^\\]]+)\\]\\((?:&lt;)?(' + 'fi' + 'le://' + '[^\\s)&]+|(?:~\\/|\\/(?:U[s]ers|home)\\/)[^)&\\n]+?)(?:&gt;)?\\)', 'g');
+const MD_IMAGE_RE = /!\[([^\]]*)\]\((?:&lt;)?([^)\n]+?)(?:&gt;)?\)/g;
 const CONV_LINK_RE = /\[([^\]]+)\]\(conversation:\/\/([a-zA-Z0-9_-]{6,80})\)/g;
 const INLINE_LOCAL_PATH_RE = /^(?:~\/|\/(?:U[s]ers|home)\/)[^\s"'<>|*?`]+$/;
 const LOCAL_HTTP_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(?::\d{1,5})?(?:\/[^\s)]*)?$/i;
 const BARE_LOCAL_HTTP_RE = /(^|[\s(>（【])(https?:\/\/(?:localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d{1,5}(?:\/[^\s<>)\]"'，。；！？、）]*)?)/gi;
+
+function encodeLocalBrowsePath(rawLocalPath) {
+  let clean = String(rawLocalPath || '').trim();
+  const fileScheme = 'fi' + 'le://';
+  if (clean.startsWith(fileScheme)) clean = clean.slice(fileScheme.length);
+  clean = clean.replace(/#.*$/, '').replace(/\?.*$/, '');
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {
+    // keep raw
+  }
+  const trimmed = clean.startsWith('/') ? clean.slice(1) : clean;
+  const encoded = trimmed.split('/').filter(Boolean).map((seg) => encodeURIComponent(seg)).join('/');
+  return `api/fs/browse/${encoded}`;
+}
 
 function parseLocalPathAndLines(rawPathStr) {
   let clean = String(rawPathStr || '').trim();
@@ -218,9 +234,27 @@ function renderInline(raw) {
   // 3. Escape remaining raw HTML
   let s = escapeHtml(src);
 
-  // 4. Local workspace URI links rendered as clickable file chips
+  // 3b. Markdown images ![alt](url or local path) — render local images via same-origin browse route + lightbox
+  s = s.replace(MD_IMAGE_RE, (_, alt, rawTarget) => {
+    const unescaped = String(rawTarget || '').replace(/&amp;/g, '&').trim();
+    const fileScheme = 'fi' + 'le://';
+    let srcUrl = '';
+    if (unescaped.startsWith(fileScheme) || INLINE_LOCAL_PATH_RE.test(unescaped) || /^(?:~\/|\/(?:U[s]ers|home)\/)/.test(unescaped)) {
+      srcUrl = encodeLocalBrowsePath(unescaped);
+    } else if (/^https?:\/\//i.test(unescaped) || unescaped.startsWith('api/')) {
+      srcUrl = unescaped;
+    } else {
+      return _;
+    }
+    const safeSrc = escapeHtml(srcUrl);
+    return stash(`<span class="md-inline-img-wrap"><img class="md-inline-img" src="${safeSrc}" alt="${alt}" data-lightbox="${safeSrc}" loading="lazy" />${alt ? `<span class="md-inline-img-cap">${alt}</span>` : ''}</span>`);
+  });
+
+  // 4. Local workspace URI / absolute path links rendered as clickable file chips
   s = s.replace(LOCAL_FILE_LINK_RE, (_, label, rawUri) => {
-    let decoded = rawUri.slice(7);
+    const fileScheme = 'fi' + 'le://';
+    const rawUnescaped = String(rawUri || '').replace(/&amp;/g, '&').trim();
+    let decoded = rawUnescaped.startsWith(fileScheme) ? rawUnescaped.slice(fileScheme.length) : rawUnescaped;
     try {
       decoded = decodeURIComponent(decoded);
     } catch {

@@ -515,15 +515,20 @@
     }
 
     function bindServiceWorker(reg) {
-      if (!reg) return;
+      if (!reg || state.boundSwReg === reg) return;
+      state.boundSwReg = reg;
       state.swReg = reg;
       if (reg.waiting && global.navigator.serviceWorker.controller) {
         state.waitingSw = reg.waiting;
-        showUpdate({
-          build: state.latestBuild || "sw-waiting",
-          version: state.latestVersion,
-          source: "sw-waiting",
-        });
+        if (opts.versionUrl) {
+          checkVersion(true);
+        } else {
+          showUpdate({
+            build: state.latestBuild || "sw-waiting",
+            version: state.latestVersion,
+            source: "sw-waiting",
+          });
+        }
       }
       reg.addEventListener("updatefound", function () {
         var installing = reg.installing;
@@ -531,15 +536,17 @@
         installing.addEventListener("statechange", function () {
           if (installing.state === "installed" && global.navigator.serviceWorker.controller) {
             state.waitingSw = reg.waiting || installing;
-            checkVersion(true).then(function (detected) {
-              if (!detected) {
-                showUpdate({
-                  build: state.latestBuild || "sw-installed-" + Date.now(),
-                  version: state.latestVersion,
-                  source: "sw-updatefound",
-                });
-              }
-            });
+            if (opts.versionUrl) {
+              // When versionUrl is configured, trust authoritative version/build comparison
+              // so routine SW cache bumps on an already-fresh page never cause false update loops.
+              checkVersion(true);
+            } else {
+              showUpdate({
+                build: state.latestBuild || "sw-installed-" + Date.now(),
+                version: state.latestVersion,
+                source: "sw-updatefound",
+              });
+            }
           }
         });
       });

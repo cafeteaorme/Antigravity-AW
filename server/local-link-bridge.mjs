@@ -318,7 +318,9 @@ export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], 
     return;
   }
 
-  const candidate = '/' + segs.join('/');
+  const candidate = segs[0] === '~'
+    ? path.join(os.homedir(), ...segs.slice(1))
+    : '/' + segs.join('/');
   const check = resolveAllowedLocalPath(candidate, extraRoots);
   if (!check.ok) {
     res.writeHead(check.statusCode || 403, { 'Content-Type': 'text/plain; charset=utf-8' });

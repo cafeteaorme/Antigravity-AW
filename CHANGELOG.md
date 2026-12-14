@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.12.1] - 2026-12-14
+
+### Fixed & Improved
+- **修复 Service Worker 误报假更新条**并动态同步侧栏版本号胶囊；
+- **支持聊天内本地 Markdown 图片直接渲染与尖括号路径链接一键打开**。
+
 ## [2.12.0] - 2026-12-14
 
 ### Added & Upgraded
