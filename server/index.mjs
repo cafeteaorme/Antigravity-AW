@@ -185,10 +185,13 @@ function serveStaticFile(res, filePath) {
   const noCache = ext === '.html' || ext === '.js' || ext === '.css' || path.basename(filePath) === 'sw.js';
   if (path.resolve(filePath) === path.join(PUBLIC_DIR, 'index.html')) {
     const raw = fs.readFileSync(filePath, 'utf8');
-    const injected = raw.replace(
-      '</head>',
-      `  <meta name="app-build" content="${SERVER_BUILD_HASH}" />\n  <meta name="app-version" content="v${APP_VERSION}" />\n</head>`,
-    );
+    const injected = raw
+      .replace(/^\s*<meta\s+name="app-(?:version|build)"[^>]*>\r?\n?/gim, '')
+      .replace(/(<button\s+id="brandVersionPill"[^>]*>)v[^<]*(<\/button>)/i, `$1v${APP_VERSION}$2`)
+      .replace(
+        '</head>',
+        `  <meta name="app-build" content="${SERVER_BUILD_HASH}" />\n  <meta name="app-version" content="v${APP_VERSION}" />\n</head>`,
+      );
     res.writeHead(200, {
       'Content-Type': mime,
       'Cache-Control': 'no-cache',
