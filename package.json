@@ -1,6 +1,6 @@
 {
   "name": "antigravity-aw",
-  "version": "2.11.1",
+  "version": "2.12.0",
   "description": "Antigravity AW（AnyWhere）— 随时随地直连的网页版 Antigravity 工作台（iPhone / iPad / 桌面浏览器，零外部 npm 依赖，支持桌面镜像、旁路提问、Swarm 与 AI Agent 一键部署）",
   "type": "module",
   "license": "MIT",

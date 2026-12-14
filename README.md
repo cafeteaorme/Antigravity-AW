@@ -21,7 +21,7 @@
 
 ---
 
-## 核心特性（v2.11.1）
+## 核心特性（v2.12.0）
 
 ### 1. 桌面端 Antigravity 1:1 实时镜像与联动
 - **原生 SQLite 索引直连 + 2 秒实时同步**：只读读取 `~/.gemini/antigravity/conversation_summaries.db` 与 `transcript_full.jsonl`，即使桌面端离线也保留官方标题、项目归属、真实工作区路径、步数与完整回复（无截断）。

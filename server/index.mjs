@@ -55,6 +55,12 @@ import {
   getGitDiff,
   getCompactGitDiffSnippet,
 } from './git-inspector.mjs';
+import {
+  buildNetworkContext,
+  inspectLocalFileMeta,
+  serveLocalBrowseFile,
+  proxyLocalHttpService,
+} from './local-link-bridge.mjs';
 import { testBark } from './notify.mjs';
 import {
   getWorkbenchState,
@@ -508,6 +514,7 @@ function computeServerBuildHash() {
     'css/spire-update-guard.css',
     'js/app.js',
     'js/markdown.js',
+    'js/local-link-runtime.js',
     'js/icons.js',
     'js/pokespire-ui.js',
     'js/spire-update-guard.js',
@@ -541,6 +548,7 @@ async function handleApi(req, res, urlObj) {
 
   if (p === '/api/health' && method === 'GET') {
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
     let activeSessionsCount = 0;
     for (const s of acp.sessions.values()) {
       if (s.status === 'running' || s.status === 'awaiting_permission') activeSessionsCount += 1;
@@ -1254,6 +1262,39 @@ async function handleApi(req, res, urlObj) {
   if (p === '/api/fs/raw' && method === 'GET') {
     const target = urlObj.searchParams.get('path') || '';
     return serveStaticFile(res, path.resolve(target));
+  }
+
+  // --- Network Context, Path-Preserving Local File Browse & Loopback Proxy ---
+  if (p === '/api/network/context' && method === 'GET') {
+    const cfg = getConfig();
+    return sendJson(res, 200, buildNetworkContext(req, { port: cfg.port || 8787, service: 'antigravity-aw' }));
+  }
+
+  if (p === '/api/fs/meta' && method === 'GET') {
+    const cfg = getConfig();
+    const extraRoots = [cfg.defaultCwd, ...(cfg.pinnedWorkspaces || [])].filter(Boolean);
+    const target = urlObj.searchParams.get('path') || '';
+    const meta = inspectLocalFileMeta(target, extraRoots);
+    return sendJson(res, meta.ok ? 200 : (meta.statusCode || 400), meta);
+  }
+
+  if (p.startsWith('/api/fs/browse/') && (method === 'GET' || method === 'HEAD')) {
+    const cfg = getConfig();
+    const extraRoots = [cfg.defaultCwd, ...(cfg.pinnedWorkspaces || [])].filter(Boolean);
+    const subPath = p.slice('/api/fs/browse/'.length);
+    const download = urlObj.searchParams.get('download') === '1';
+    return serveLocalBrowseFile(req, res, subPath, extraRoots, { download });
+  }
+
+  if ((m = p.match(/^\/api\/local-proxy\/(\d+)(\/.*)?$/))) {
+    const portStr = m[1];
+    const restPath = m[2];
+    if (!restPath) {
+      res.writeHead(302, { Location: `${portStr}/${urlObj.search || ''}` });
+      return res.end();
+    }
+    const cfg = getConfig();
+    return proxyLocalHttpService(req, res, portStr, restPath, urlObj.search, { selfPort: cfg.port || 8787 });
   }
 
   if (p === '/api/upload' && method === 'POST') {

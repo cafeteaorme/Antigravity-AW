@@ -23,6 +23,8 @@ const SHARED_FILES = [
   'public/css/spire-update-guard.css',
   'public/js/pokespire-ui.js',
   'public/js/markdown.js',
+  'public/js/local-link-runtime.js',
+  'server/local-link-bridge.mjs',
   'scripts/sync-shared-core.mjs',
 ];
 

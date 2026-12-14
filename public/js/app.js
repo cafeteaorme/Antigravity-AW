@@ -7,6 +7,14 @@ import {
   syncSlidingTabs,
   triggerStagePush,
 } from './pokespire-ui.js';
+import {
+  initLocalLinkRuntime,
+  onNetworkContextChange,
+  refreshNetworkContext,
+  renderNetworkSettingsSectionHtml,
+  bindNetworkSettingsSection,
+  syncSidebarNetworkBadge,
+} from './local-link-runtime.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -1065,6 +1073,33 @@ async function enterApp() {
   const lanPromise = loadLanSessions();
   loadUsage(false);
   startPeerPolling();
+  initLocalLinkRuntime({
+    api,
+    openModal,
+    closeModal,
+    openLightbox,
+    showToast,
+    sfxTap: () => sfx.tap(),
+    onOpenDir: async (dirPath) => {
+      openRightPane('files');
+      await loadFsDir(dirPath);
+    },
+    onInsertCite: (fp) => {
+      const inp = $('promptInput');
+      if (!inp) return;
+      const prefix = inp.value && !/\s$/.test(inp.value) ? ' ' : '';
+      inp.value += `${prefix}@${fp} `;
+      inp.focus();
+      autoResizeTextarea();
+      showToast('已将路径引用到输入框');
+    },
+    onOpenConv: async (convId) => {
+      const ok = await openDeepLinkConversation(convId);
+      if (!ok) showToast(`未找到会话 ${convId}`, 2600);
+    },
+  });
+  onNetworkContextChange(() => syncSidebarNetworkBadge($('sidebarNetPill')));
+  syncSidebarNetworkBadge($('sidebarNetPill'));
 
   const route = pendingBootRoute || captureBootRouteParams();
   pendingBootRoute = null;
@@ -5724,13 +5759,14 @@ function closeLightbox() {
 }
 
 // --- Modals ---
-function openModal(title, html) {
+function openModal(title, html, onMount = null) {
   const wasHidden = $('modalOverlay').classList.contains('hidden');
   $('modalTitle').textContent = title;
   $('modalBody').innerHTML = html;
   $('modalOverlay').classList.remove('hidden');
   SpireUIStack.push('modal', closeModal);
   if (wasHidden) sfx.modalOpen();
+  if (typeof onMount === 'function') onMount($('modalBody'));
 }
 
 function closeModal() {
@@ -6335,6 +6371,7 @@ async function openDesktopDispatchModal() {
 
   let selectedDispatchModel = 'pro';
   syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
   $('dispatchModelTabs')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-dispatch-model]');
     if (!btn) return;
@@ -6344,6 +6381,7 @@ async function openDesktopDispatchModal() {
     });
     sfx.tap();
     syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
   });
 
   $('doDispatchBtn').onclick = async () => {
@@ -6417,6 +6455,10 @@ async function openSettingsModal() {
   const thoughts = thoughtOpt?.options || [];
 
   openModal('设置、外观、音效与安全', `
+    <div class="card-block">
+      <strong style="font-size:13.5px;display:inline-flex;align-items:center;gap:6px;">${ico('globe', 'ico-sm')}<span>网络连接与本地链接路由（内网 / NAS / 外网）</span></strong>
+      ${renderNetworkSettingsSectionHtml()}
+    </div>
     <div class="card-block">
       <strong style="font-size:13.5px;display:inline-flex;align-items:center;gap:6px;">${ico('palette', 'ico-sm')}<span>双 UI 风格、主题配色与动效</span></strong>
       <div class="field">
@@ -6611,6 +6653,7 @@ async function openSettingsModal() {
   `);
 
   syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
 
   $('setUiStyleTabs')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-set-uistyle]');
@@ -6622,6 +6665,7 @@ async function openSettingsModal() {
     });
     sfx.toggle(state.uiStyle === 'pokespire');
     syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
   });
 
   $('setPaletteGrid')?.addEventListener('click', (e) => {
@@ -6638,6 +6682,7 @@ async function openSettingsModal() {
     const spec = PALETTES.find((p) => p.id === state.palette);
     sfx.toggle(spec?.brightness === 'dark');
     syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
   });
 
   const syncFontScaleUi = (pct) => {
@@ -6652,6 +6697,7 @@ async function openSettingsModal() {
       el.classList.toggle('active', Number(el.dataset.fontPreset) === state.fontScale);
     });
     syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
   };
 
   $('setFontPresets')?.addEventListener('click', (e) => {
@@ -6674,6 +6720,7 @@ async function openSettingsModal() {
     });
     sfx.tap();
     syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
   });
 
   $('setGlobalModeTabs')?.addEventListener('click', async (e) => {
@@ -6690,6 +6737,7 @@ async function openSettingsModal() {
       });
       sfx.tap();
       syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
       showToast(`全局执行模式已切至 ${btn.textContent}（已同步当前会话）`);
     } catch (err) {
       sfx.error();
@@ -6710,6 +6758,7 @@ async function openSettingsModal() {
       });
       sfx.tap();
       syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
       renderComposerState();
       showToast(val === 'interrupt' ? '已设为运行中立即插话' : '已设为运行中排队等待');
     } catch (err) {
@@ -6730,6 +6779,7 @@ async function openSettingsModal() {
       });
       sfx.tap();
       syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
       const labelMap = { auto: '智能自动（桌面项目双端同步）', desktop: '桌面优先', lan: '仅本地引擎' };
       showToast(`新建会话策略已切为「${labelMap[val] || val}」`);
     } catch (err) {
@@ -6750,6 +6800,7 @@ async function openSettingsModal() {
       });
       sfx.tap();
       syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
       renderComposerMeta();
       showToast(val === 'dispatch' ? '桌面历史会话默认改为派单给桌面端' : '桌面历史会话默认改为原地续聊');
     } catch (err) {
@@ -6846,6 +6897,7 @@ async function openSettingsModal() {
     });
     sfx.tap();
     syncSlidingTabs($('modalBody'));
+  bindNetworkSettingsSection($('modalBody'));
     renderComposerMeta();
     showToast('已保存默认思考强度');
   });
@@ -7132,6 +7184,7 @@ function wireEvents() {
     }
   });
   $('openSettingsBtn').onclick = () => openSettingsModal();
+  $('sidebarNetPill')?.addEventListener('click', () => { sfx.tap(); openSettingsModal(); });
   $('peerSwitchPill')?.addEventListener('click', () => {
     sfx.tap();
     const cwd = getActiveWorkspaceForWorkbench();
@@ -8301,6 +8354,7 @@ function wireEvents() {
     if (document.visibilityState === 'visible' && state.authenticated) {
       if (!state.sse || state.sse.readyState === EventSource.CLOSED) connectSse();
       recoverWorkspaceAfterResume('visibility');
+      refreshNetworkContext({ force: true });
     }
   });
   window.addEventListener('pageshow', (e) => {

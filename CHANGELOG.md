@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.12.0] - 2026-12-14
+
+### Added & Upgraded
+- **实时内外网检测与智能链接选路**：新增 `GET /api/network/context` 自动区分本机直连、局域网内网、NAS/反代内网中转与外网中转，设置页提供网络状态卡片与路由策略切换，侧栏底部显示极简网络微标。
+- **会话内电脑本地文件/目录与本机 HTTP 预览全能直开**：支持点击 `file://` 链接（含 `#L10-L20` 行号高亮）、反引号本地路径芯片与 `conversation://` 跳转；新增 `GET /api/fs/meta` 与路径式只读托管 `GET /api/fs/browse/...`（保活本地 HTML 全部相对资源并支持 HTTP `Range 206` 音视频流播放）；新增严格锁定 `127.0.0.1` 的安全回环反代 `/api/local-proxy/:port/*`，无论直连、NAS 子路径反代还是外网 HTTPS 均可一键打开本机预览服务。
+- **Service Worker 升级至 `agy-lan-v2.12.0`**。
+
 ## [2.11.1] - 2026-12-14
 
 ### Updated

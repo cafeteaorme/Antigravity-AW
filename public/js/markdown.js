@@ -50,7 +50,7 @@ const CODE_KEYWORDS = new Set([
   'if', 'then', 'fi', 'elif', 'esac', 'done', 'local', 'export', 'echo', 'exit', 'set',
 ]);
 
-function highlightCode(rawCode, langRaw = '') {
+export function highlightCode(rawCode, langRaw = '') {
   const lang = String(langRaw || '').trim().toLowerCase();
   const escaped = escapeHtml(rawCode);
   if (!escaped) return '';
@@ -140,6 +140,41 @@ function buildCodeBlockHtml(lang, code, idx, streaming = false) {
 }
 
 const LOCAL_FILE_LINK_RE = new RegExp('\\[([^\\]]+)\\]\\((' + 'fi' + 'le://' + '[^\\s)]+)\\)', 'g');
+const CONV_LINK_RE = /\[([^\]]+)\]\(conversation:\/\/([a-zA-Z0-9_-]{6,80})\)/g;
+const INLINE_LOCAL_PATH_RE = /^(?:~\/|\/(?:U[s]ers|home)\/)[^\s"'<>|*?`]+$/;
+const LOCAL_HTTP_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(?::\d{1,5})?(?:\/[^\s)]*)?$/i;
+const BARE_LOCAL_HTTP_RE = /(^|[\s(>（【])(https?:\/\/(?:localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d{1,5}(?:\/[^\s<>)\]"'，。；！？、）]*)?)/gi;
+
+function parseLocalPathAndLines(rawPathStr) {
+  let clean = String(rawPathStr || '').trim();
+  let lineStart = 0;
+  let lineEnd = 0;
+  const hashLine = clean.match(/#L(\d+)(?:-L?(\d+))?$/i);
+  if (hashLine) {
+    lineStart = Number.parseInt(hashLine[1], 10) || 0;
+    lineEnd = Number.parseInt(hashLine[2] || hashLine[1], 10) || lineStart;
+    clean = clean.slice(0, -hashLine[0].length);
+  } else {
+    const colonLine = clean.match(/:(\d+)(?:-(\d+))?$/);
+    if (colonLine) {
+      lineStart = Number.parseInt(colonLine[1], 10) || 0;
+      lineEnd = Number.parseInt(colonLine[2] || colonLine[1], 10) || lineStart;
+      clean = clean.slice(0, -colonLine[0].length);
+    }
+  }
+  return { clean, lineStart, lineEnd };
+}
+
+function buildLocalFileChipHtml(labelHtml, cleanPath, lineStart, lineEnd, extraClass = '') {
+  const lineAttrs = lineStart > 0
+    ? ` data-line-start="${lineStart}" data-line-end="${lineEnd || lineStart}"`
+    : '';
+  const lineBadge = lineStart > 0
+    ? `<span class="md-file-line-tag">L${lineStart}${lineEnd && lineEnd !== lineStart ? `-${lineEnd}` : ''}</span>`
+    : '';
+  const cls = `md-file-chip is-clickable${extraClass ? ` ${extraClass}` : ''}`;
+  return `<button type="button" class="${cls}" data-local-file="${escapeHtml(cleanPath)}"${lineAttrs} title="点击打开电脑本地文件：${escapeHtml(cleanPath)}">${ico('fileText', 'ico-xs')}<span>${labelHtml}</span>${lineBadge}</button>`;
+}
 
 function renderInline(raw) {
   const tokens = [];
@@ -151,8 +186,17 @@ function renderInline(raw) {
 
   let src = String(raw ?? '');
 
-  // 1. Protect inline code first
-  src = src.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code>${escapeHtml(code)}</code>`));
+  // 1. Protect inline code first (upgrade clear local file paths into clickable file chips)
+  src = src.replace(/`([^`\n]+)`/g, (_, code) => {
+    const trimmed = String(code || '').trim();
+    if (trimmed.length >= 4 && trimmed.length <= 400 && INLINE_LOCAL_PATH_RE.test(trimmed)) {
+      const { clean, lineStart, lineEnd } = parseLocalPathAndLines(trimmed);
+      if (clean.length >= 4) {
+        return stash(buildLocalFileChipHtml(escapeHtml(trimmed), clean, lineStart, lineEnd, 'is-inline-path'));
+      }
+    }
+    return stash(`<code>${escapeHtml(code)}</code>`);
+  });
 
   // 2. Whitelisted safe rich-text coloring & semantic tags before HTML escaping
   src = src.replace(/<span\s+style=(["'])(.*?)\1\s*>([\s\S]*?)<\/span>/gi, (_, _q, style, inner) => {
@@ -174,15 +218,35 @@ function renderInline(raw) {
   // 3. Escape remaining raw HTML
   let s = escapeHtml(src);
 
-  // 4. Local workspace URI links rendered as desktop-style file chips
+  // 4. Local workspace URI links rendered as clickable file chips
   s = s.replace(LOCAL_FILE_LINK_RE, (_, label, rawUri) => {
-    const cleanPath = decodeURIComponent(rawUri.slice(7)).replace(/#L\d+(?:-L\d+)?$/, '');
-    return `<span class="md-file-chip" title="${escapeHtml(cleanPath)}">${ico('fileText', 'ico-xs')}<span>${label}</span></span>`;
+    let decoded = rawUri.slice(7);
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      // keep raw
+    }
+    const { clean, lineStart, lineEnd } = parseLocalPathAndLines(decoded);
+    return stash(buildLocalFileChipHtml(label, clean, lineStart, lineEnd));
   });
 
-  // 5. Standard web / relative links [label](url)
+  // 4b. Internal conversation:// deep links
+  s = s.replace(CONV_LINK_RE, (_, label, convId) => {
+    return stash(`<button type="button" class="md-conv-chip is-clickable" data-conv-link="${escapeHtml(convId)}" title="站内切换到该会话">${ico('chat', 'ico-xs')}<span>${label}</span></button>`);
+  });
+
+  // 5. Standard web / relative links [label](url) — detect local/LAN HTTP previews for smart routing
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, (_, label, url) => {
-    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    const rawHref = url.replace(/&amp;/g, '&');
+    if (LOCAL_HTTP_URL_RE.test(rawHref)) {
+      return stash(`<a class="md-local-http-link" href="${url}" data-local-http-url="${url}" target="_blank" rel="noopener noreferrer">${label}<span class="md-link-route-tag">本机服务</span></a>`);
+    }
+    return stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+  });
+
+  // 5b. Bare local/LAN HTTP service URLs (e.g. http://127.0.0.1:8792/index.html)
+  s = s.replace(BARE_LOCAL_HTTP_RE, (_, lead, url) => {
+    return `${lead}${stash(`<a class="md-local-http-link" href="${url}" data-local-http-url="${url}" target="_blank" rel="noopener noreferrer">${url}<span class="md-link-route-tag">本机服务</span></a>`)}`;
   });
 
   // 6. ==highlight== syntax
