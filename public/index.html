@@ -47,9 +47,12 @@
       <div class="sidebar-top">
         <div class="brand-row">
           <div class="brand-left">
-            <img src="icon.svg" alt="Antigravity" />
-            <span class="brand-title">Antigravity</span>
-            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.8.0</button>
+            <button id="brandUpdateBtn" type="button" class="brand-update-btn" title="点击检查或更新工作台版本" aria-label="Antigravity 版本检查与更新">
+              <img src="icon.svg" alt="Antigravity" />
+              <span class="brand-title">Antigravity</span>
+              <span id="brandNewBadge" class="brand-new-badge hidden" aria-hidden="true">NEW</span>
+            </button>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.11.0</button>
           </div>
           <div class="brand-right-actions">
             <button id="dispatchDesktopBtn" type="button" class="icon-btn sidebar-compact-btn hidden" title="向桌面端派单"></button>
@@ -61,6 +64,7 @@
         <div class="search-box">
           <span id="searchIconSlot"></span>
           <input id="sidebarSearch" type="search" placeholder="搜索标题、项目或历史正文" autocomplete="off" />
+          <button id="globalSearchBtn" type="button" class="search-global-btn" title="全局全文搜索 (Cmd+K)" aria-label="全局全文搜索"></button>
         </div>
 
         <div id="sidebarControls" class="sidebar-controls-row">
@@ -70,10 +74,11 @@
           </div>
           <div id="sidebarSortControl" class="sort-pill-wrap">
             <button id="sidebarSortBtn" type="button" class="sort-pill-btn" aria-haspopup="listbox" aria-expanded="false" title="切换会话排序方式">
-              <span id="sidebarSortLabel">置顶 + 最近活动</span>
+              <span id="sidebarSortLabel">置顶 + 活跃优先</span>
             </button>
             <div id="sidebarSortMenu" class="sort-popover hidden" role="listbox" aria-label="会话排序方式">
-              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="pinned_updated">置顶 + 最近活动</button>
+              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="active_pinned_updated">置顶 + 活跃优先</button>
+              <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="pinned_updated">置顶 + 最近活动</button>
               <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="updated">纯最近活动</button>
             </div>
           </div>
@@ -92,6 +97,7 @@
 
       <div class="sidebar-footer">
         <div id="quotaTipsPopover" class="quota-tips-popover hidden" role="dialog" aria-label="模型额度详情与重置时间"></div>
+        <button id="peerSwitchPill" type="button" class="peer-switch-pill hidden" title="切换到 Codex 工作台"></button>
         <div id="quotaMini" class="quota-mini" role="button" tabindex="0" aria-expanded="false" aria-controls="quotaTipsPopover" title="点击展开详细额度与重置时间">
           <div class="qm-loading">额度加载中...</div>
         </div>
@@ -152,6 +158,7 @@
       <footer id="composerWrap" class="composer-wrap">
         <div class="composer-inner">
           <div id="slashPopover" class="slash-popover hidden"></div>
+          <div id="atFilePopover" class="slash-popover at-file-popover hidden" role="listbox" aria-label="引用工作区文件"></div>
           <div id="pluginPopover" class="workbench-popover hidden" role="dialog" aria-label="常用插件与中文说明"></div>
           <div id="tplPopover" class="workbench-popover hidden" role="dialog" aria-label="共享 Prompt 模板库"></div>
           <div id="modelPopover" class="model-popover hidden" role="dialog" aria-label="选择模型与思考强度"></div>
@@ -180,6 +187,7 @@
             <span id="ctxUsageBadge" class="composer-ctx-readout">0 / 1M</span>
           </div>
 
+          <div id="handoffBanner" class="handoff-banner hidden" role="status" aria-live="polite"></div>
           <div id="queueStrip" class="queue-strip hidden" aria-live="polite"></div>
           <div id="attachStrip" class="attach-strip hidden"></div>
 

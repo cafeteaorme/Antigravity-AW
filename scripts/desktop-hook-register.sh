@@ -15,6 +15,12 @@ if [[ -z "${ANTIGRAVITY_LS_ADDRESS:-}" || -z "${ANTIGRAVITY_CSRF_TOKEN:-}" ]]; t
   exit 1
 fi
 
+if [[ "${ANTIGRAVITY_PROJECT_ID:-}" == "default-cli-project" ]]; then
+  [[ "$SILENT" == "1" ]] && exit 0
+  echo "检测到 CLI 会话环境，已跳过覆盖桌面端桥接登记" >&2
+  exit 0
+fi
+
 if [[ ! -f "$TOKEN_FILE" ]]; then
   [[ "$SILENT" == "1" ]] && exit 0
   echo "未找到桥接令牌 $TOKEN_FILE，请先启动一次 agy-lan" >&2

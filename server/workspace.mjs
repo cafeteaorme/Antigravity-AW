@@ -2,7 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { UPLOADS_DIR } from './config.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const FUZZY_SKIP_NAMES = new Set(['.git', 'node_modules', '.next', 'dist', 'build', '.DS_Store']);
+const FUZZY_CACHE_TTL_MS = 5000;
+const FUZZY_CACHE_MAX_CWDS = 16;
+const fuzzyFileListCache = new Map();
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg']);
 const TEXT_EXTS = new Set([
@@ -208,4 +217,187 @@ export function resolveUploadPath(storedName) {
     throw new Error('附件不存在');
   }
   return full;
+}
+
+function hasSkippedSegment(relPath) {
+  const parts = String(relPath || '').split('/');
+  for (const seg of parts) {
+    if (FUZZY_SKIP_NAMES.has(seg)) return true;
+  }
+  return false;
+}
+
+async function listWorkspaceFilesFast(resolvedCwd) {
+  const now = Date.now();
+  const cached = fuzzyFileListCache.get(resolvedCwd);
+  if (cached && now - cached.ts < FUZZY_CACHE_TTL_MS) {
+    return cached.relPaths;
+  }
+
+  let relPaths = null;
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-c', 'core.quotepath=false', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+      {
+        cwd: resolvedCwd,
+        timeout: 6000,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: 'utf8',
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      },
+    );
+    const seen = new Set();
+    const list = [];
+    for (const raw of String(stdout || '').split('\0')) {
+      if (!raw) continue;
+      const rel = raw.replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!rel || seen.has(rel) || hasSkippedSegment(rel)) continue;
+      seen.add(rel);
+      list.push(rel);
+      if (list.length >= 10000) break;
+    }
+    relPaths = list;
+  } catch {
+    relPaths = null;
+  }
+
+  if (relPaths === null) {
+    // Bounded BFS walk fallback (depth <= 5, max 2500 entries)
+    const maxDepth = 5;
+    const maxEntries = 2500;
+    const list = [];
+    const queue = [{ dir: resolvedCwd, prefix: '', depth: 0 }];
+    let visited = 0;
+
+    while (queue.length > 0 && list.length < maxEntries && visited < maxEntries * 2) {
+      const { dir, prefix, depth } = queue.shift();
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of entries) {
+        if (list.length >= maxEntries) break;
+        if (FUZZY_SKIP_NAMES.has(ent.name)) continue;
+        visited += 1;
+        const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+        if (ent.isFile()) {
+          list.push(rel);
+        } else if (ent.isDirectory() && depth < maxDepth) {
+          queue.push({ dir: path.join(dir, ent.name), prefix: rel, depth: depth + 1 });
+        }
+      }
+    }
+    relPaths = list;
+  }
+
+  if (fuzzyFileListCache.size >= FUZZY_CACHE_MAX_CWDS) {
+    const oldestKey = fuzzyFileListCache.keys().next().value;
+    if (oldestKey !== undefined) fuzzyFileListCache.delete(oldestKey);
+  }
+  fuzzyFileListCache.set(resolvedCwd, { ts: now, relPaths });
+  return relPaths;
+}
+
+function subsequenceScore(haystack, needle) {
+  let hi = 0;
+  let score = 0;
+  let consecutive = 0;
+  for (let ni = 0; ni < needle.length; ni += 1) {
+    const ch = needle[ni];
+    const idx = haystack.indexOf(ch, hi);
+    if (idx === -1) return -1;
+    if (idx === hi && ni > 0) {
+      consecutive += 1;
+      score += 6 + Math.min(consecutive * 2, 10);
+    } else {
+      consecutive = 0;
+      score += 1;
+    }
+    if (idx === 0) {
+      score += 8;
+    } else {
+      const prev = haystack[idx - 1];
+      if (prev === '/' || prev === '.' || prev === '-' || prev === '_') {
+        score += 5;
+      }
+    }
+    hi = idx + 1;
+  }
+  return score - Math.min(40, Math.floor((haystack.length - needle.length) / 3));
+}
+
+function scoreFuzzyPath(relPath, queryLower) {
+  const relLower = relPath.toLowerCase();
+  const slashIdx = relLower.lastIndexOf('/');
+  const nameLower = slashIdx >= 0 ? relLower.slice(slashIdx + 1) : relLower;
+
+  if (nameLower === queryLower) return 1000;
+  if (nameLower.startsWith(queryLower)) return 820 - Math.min(120, nameLower.length - queryLower.length);
+  const nameContains = nameLower.indexOf(queryLower);
+  if (nameContains >= 0) return 680 - Math.min(80, nameContains * 2) - Math.min(80, nameLower.length);
+  const relContains = relLower.indexOf(queryLower);
+  if (relContains >= 0) return 520 - Math.min(100, relContains) - Math.min(80, relLower.length);
+
+  const nameSub = subsequenceScore(nameLower, queryLower);
+  if (nameSub >= 0) return 320 + nameSub;
+
+  const relSub = subsequenceScore(relLower, queryLower);
+  if (relSub >= 0) return 120 + relSub;
+
+  return -1;
+}
+
+export async function fuzzySearchWorkspaceFiles(cwd, query = '', { limit = 25 } = {}) {
+  const rawCwd = String(cwd || '').trim();
+  if (!rawCwd) {
+    throw new Error('缺少工作区路径 cwd');
+  }
+  const resolved = path.resolve(rawCwd);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`路径不存在: ${resolved}`);
+  }
+  const st = fs.statSync(resolved);
+  if (!st.isDirectory()) {
+    throw new Error(`不是目录: ${resolved}`);
+  }
+
+  const maxResults = Math.max(1, Math.min(100, Number(limit) || 25));
+  const relPaths = await listWorkspaceFilesFast(resolved);
+  const q = String(query || '').trim().toLowerCase();
+
+  let matched;
+  if (!q) {
+    matched = [...relPaths]
+      .sort((a, b) => {
+        const da = a.split('/').length;
+        const db = b.split('/').length;
+        if (da !== db) return da - db;
+        return a.localeCompare(b);
+      })
+      .slice(0, maxResults);
+  } else {
+    const scored = [];
+    for (const rel of relPaths) {
+      const score = scoreFuzzyPath(rel, q);
+      if (score >= 0) scored.push({ rel, score });
+    }
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.rel.length !== b.rel.length) return a.rel.length - b.rel.length;
+      return a.rel.localeCompare(b.rel);
+    });
+    matched = scored.slice(0, maxResults).map((item) => item.rel);
+  }
+
+  const files = matched.map((relPath) => ({
+    path: path.resolve(resolved, relPath),
+    relPath,
+    name: path.basename(relPath),
+    type: 'file',
+  }));
+
+  return { ok: true, files };
 }

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { getSharedPinnedWorkspaces, syncSharedPinnedWorkspaces } from './workbench-bridge.mjs';
 
 export const CONFIG_DIR = process.env.AGY_LAN_CONFIG_DIR
   ? path.resolve(process.env.AGY_LAN_CONFIG_DIR)
@@ -87,11 +88,14 @@ export function initConfig(initialPin = null) {
       defaultMode: 'auto',
       autoApprovePermissions: true,
       showDispatchButton: false,
+      newSessionRoute: 'auto',
       desktopSendMode: 'handoff',
       runningSendPolicy: 'queue',
       defaultModel: 'gemini-4-neon',
       defaultThoughtLevel: 'high',
       quickPhrases: ['继续', '总结当前进度', '运行测试验证', '详细展开说明'],
+      peerWorkbenchUrl: '',
+      publicBaseUrl: '',
       pinnedWorkspaces: [
         ...(fs.existsSync(docsDir) ? [{ name: 'Documents', path: docsDir }] : []),
         { name: 'Home', path: os.homedir() },
@@ -125,7 +129,28 @@ export function saveConfig(patch) {
   const cfg = getConfig();
   const next = { ...cfg, ...patch };
   writeJsonAtomic(CONFIG_FILE, next, 0o600);
+  if (Array.isArray(patch?.pinnedWorkspaces)) {
+    syncSharedPinnedWorkspaces(patch.pinnedWorkspaces);
+  }
   return next;
+}
+
+function mergePinnedWorkspaces(localList = [], sharedList = []) {
+  const merged = [];
+  const seen = new Set();
+  const addItem = (w) => {
+    if (!w || typeof w.path !== 'string' || !w.path.trim()) return;
+    const norm = path.resolve(w.path.trim());
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    merged.push({
+      name: String(w.name || path.basename(norm) || norm).trim(),
+      path: w.path.trim(),
+    });
+  };
+  for (const w of Array.isArray(localList) ? localList : []) addItem(w);
+  for (const w of Array.isArray(sharedList) ? sharedList : []) addItem(w);
+  return merged.slice(0, 30);
 }
 
 export function setPin(newPin) {
@@ -145,11 +170,14 @@ export function getPublicConfig() {
     defaultMode: cfg.defaultMode || 'auto',
     autoApprovePermissions: cfg.autoApprovePermissions !== false,
     showDispatchButton: Boolean(cfg.showDispatchButton),
+    newSessionRoute: ['auto', 'desktop', 'lan'].includes(cfg.newSessionRoute) ? cfg.newSessionRoute : 'auto',
     desktopSendMode: cfg.desktopSendMode === 'dispatch' ? 'dispatch' : 'handoff',
     runningSendPolicy: cfg.runningSendPolicy === 'interrupt' ? 'interrupt' : 'queue',
     defaultModel: cfg.defaultModel,
     defaultThoughtLevel: cfg.defaultThoughtLevel,
-    pinnedWorkspaces: cfg.pinnedWorkspaces || [],
+    peerWorkbenchUrl: String(cfg.peerWorkbenchUrl || '').trim(),
+    publicBaseUrl: String(cfg.publicBaseUrl || '').trim(),
+    pinnedWorkspaces: mergePinnedWorkspaces(cfg.pinnedWorkspaces || [], getSharedPinnedWorkspaces()),
     recentWorkspaces: cfg.recentWorkspaces || [],
     quickPhrases: cfg.quickPhrases || ['继续', '总结当前进度', '运行测试验证', '详细展开说明'],
     bark: {
@@ -340,10 +368,7 @@ export function upsertBtwThreadEntry(targetKind, targetId, entry) {
 export function markBtwEntriesMerged(targetKind, targetId, btwIds = []) {
   const idSet = new Set((Array.isArray(btwIds) ? btwIds : []).filter(Boolean));
   if (!idSet.size) return loadBtwThread(targetKind, targetId);
-  const nowIso = new Date().toISOString();
-  const list = loadBtwThread(targetKind, targetId).map((e) => (
-    idSet.has(e.btwId) ? { ...e, mergedAt: nowIso } : e
-  ));
+  const list = loadBtwThread(targetKind, targetId).filter((e) => !idSet.has(e.btwId));
   return saveBtwThread(targetKind, targetId, list);
 }
 

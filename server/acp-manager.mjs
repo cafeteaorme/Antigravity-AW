@@ -10,6 +10,7 @@ import {
   recordBtwSessionId,
   loadBtwThread,
   upsertBtwThreadEntry,
+  getLinkedDesktopConv,
 } from './config.mjs';
 import { sendBark } from './notify.mjs';
 import { isQuestionToolName, parseAskQuestionPayload, isAcpQuestionEcho } from './question-parser.mjs';
@@ -845,6 +846,7 @@ export class AcpManager extends EventEmitter {
         title: 'Antigravity 等待审批',
         body: `会话「${sess?.title || sessionId.slice(0, 8)}」请求执行：${toolTitle}`,
         group: 'Antigravity',
+        convId: getLinkedDesktopConv(sessionId) || sessionId,
       }).catch(() => {});
     }
   }
@@ -1317,6 +1319,7 @@ export class AcpManager extends EventEmitter {
               title: `等待确认 · ${sess.title || 'Antigravity'}`,
               body: qText.slice(0, 260),
               group: 'Antigravity',
+              convId: getLinkedDesktopConv(sessionId) || sessionId,
             }).catch(() => {});
           } else {
             // Collect assistant reply text generated after this user turn
@@ -1337,6 +1340,7 @@ export class AcpManager extends EventEmitter {
               title: `${sess.title || 'Antigravity'} (${elapsedSec}s)`,
               body: summary,
               group: 'Antigravity',
+              convId: getLinkedDesktopConv(sessionId) || sessionId,
             }).catch(() => {});
           }
         }
@@ -1402,6 +1406,25 @@ export class AcpManager extends EventEmitter {
       recent || '（暂无历史文本）',
     ].join('\n');
     return { contextText, cwd: sess.cwd, title: sess.title };
+  }
+
+  buildHandoffSummaryFromSession(sessionId) {
+    const sess = this.sessions.get(sessionId);
+    if (!sess) return { summary: '', cwd: '', title: '' };
+    const recent = (sess.items || [])
+      .filter((it) => (it.type === 'user' || it.type === 'assistant') && !it.isQuestionEcho && String(it.text || '').trim())
+      .slice(-8)
+      .map((it) => {
+        const role = it.type === 'user' ? '用户' : 'Antigravity';
+        const limit = it.type === 'user' ? 600 : 1200;
+        return `### ${role}\n${String(it.text || '').trim().slice(0, limit)}`;
+      })
+      .join('\n\n');
+    return {
+      summary: recent.slice(0, 6000),
+      cwd: sess.cwd || '',
+      title: sess.title || '',
+    };
   }
 
   getBtwThreadWithLive(targetKind, targetId) {

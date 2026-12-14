@@ -78,6 +78,7 @@
         getCopy: null,
         parseResponse: null,
         beforeUpdate: null,
+        onAvailable: null,
         onShow: null,
         onDismiss: null,
         useQueryBust: true,
@@ -93,6 +94,7 @@
       baselineVersion: String(opts.currentVersion || "").trim(),
       latestBuild: "",
       latestVersion: "",
+      hasUpdate: false,
       source: "",
       visible: false,
       busy: false,
@@ -289,11 +291,18 @@
       var force = Boolean(info && info.force);
       var key = getTargetKey(build, version);
 
-      if (!force && getDismissedKey() === key) return;
-
       state.latestBuild = build || state.latestBuild;
       state.latestVersion = version || state.latestVersion;
+      state.hasUpdate = true;
       state.source = (info && info.source) || "version";
+      if (typeof opts.onAvailable === "function") {
+        try {
+          opts.onAvailable({ build: state.latestBuild, version: state.latestVersion, source: state.source });
+        } catch (_) {}
+      }
+
+      if (!force && getDismissedKey() === key) return;
+
       clearConfirmState();
 
       var host = ensureDom();
@@ -634,6 +643,7 @@
           baselineVersion: state.baselineVersion,
           latestBuild: state.latestBuild,
           latestVersion: state.latestVersion,
+          hasUpdate: state.hasUpdate,
           visible: state.visible,
           confirming: state.confirming,
         };

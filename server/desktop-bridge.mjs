@@ -78,6 +78,165 @@ export function getBrainSwarmSnapshot(convId) {
 let convServiceCache = { map: new Map(), fetchedAt: 0, online: false };
 let sqliteCache = { data: null, fetchedAt: 0, mtimeMs: 0 };
 const tailInspectCache = new Map(); // path -> { mtimeMs, grillCount, data }
+const pendingCreatedConvs = new Map(); // convId -> { id, title, model, projectId, projectName, workspacePath, promptText, createdAt, expiresAt }
+
+function prunePendingCreatedConvs() {
+  const now = Date.now();
+  for (const [id, rec] of pendingCreatedConvs.entries()) {
+    if (!rec || rec.expiresAt <= now) pendingCreatedConvs.delete(id);
+  }
+}
+
+function normalizePathForMatch(p = '') {
+  const raw = String(p || '').trim();
+  if (!raw) return '';
+  try {
+    return path.resolve(raw).replace(/\/+$/, '') || '/';
+  } catch {
+    return raw.replace(/\/+$/, '');
+  }
+}
+
+export function resolveDesktopProjectForPath(cwd = '', explicitProjectId = '') {
+  const sqlIdx = loadSqliteIndex(false);
+  const pidExplicit = String(explicitProjectId || '').trim();
+  if (pidExplicit && pidExplicit !== 'default-cli-project') {
+    if (pidExplicit === 'outside-of-project') {
+      return {
+        matched: true,
+        projectId: 'outside-of-project',
+        projectName: '未归属项目',
+        workspacePath: normalizePathForMatch(cwd),
+        matchType: 'explicit_outside',
+      };
+    }
+    if (sqlIdx.projectNameById.has(pidExplicit) || sqlIdx.projectWorkspaceById.has(pidExplicit)) {
+      const ws = sqlIdx.projectWorkspaceById.get(pidExplicit) || normalizePathForMatch(cwd);
+      const name = sqlIdx.projectNameById.get(pidExplicit) || (ws ? path.basename(ws) : `项目 ${pidExplicit.slice(0, 8)}`);
+      return {
+        matched: true,
+        projectId: pidExplicit,
+        projectName: name,
+        workspacePath: ws,
+        matchType: 'explicit',
+      };
+    }
+  }
+
+  const target = normalizePathForMatch(cwd);
+  if (!target) {
+    return { matched: false, projectId: '', projectName: '', workspacePath: '', matchType: 'none' };
+  }
+
+  let bestExact = null;
+  let bestPrefix = null;
+  for (const [pid, knownWs] of sqlIdx.projectWorkspaceById.entries()) {
+    if (!pid || pid === 'default-cli-project' || pid === 'outside-of-project' || !knownWs) continue;
+    const normWs = normalizePathForMatch(knownWs);
+    if (!normWs) continue;
+    const name = sqlIdx.projectNameById.get(pid) || path.basename(normWs) || `项目 ${pid.slice(0, 8)}`;
+    if (target === normWs) {
+      bestExact = { matched: true, projectId: pid, projectName: name, workspacePath: normWs, matchType: 'exact' };
+      break;
+    }
+    if (target.startsWith(normWs + '/')) {
+      if (!bestPrefix || normWs.length > bestPrefix.workspacePath.length) {
+        bestPrefix = { matched: true, projectId: pid, projectName: name, workspacePath: normWs, matchType: 'prefix' };
+      }
+    }
+  }
+  if (bestExact) return bestExact;
+  if (bestPrefix) return bestPrefix;
+  return { matched: false, projectId: '', projectName: '', workspacePath: target, matchType: 'unmatched' };
+}
+
+export async function evaluateNewSessionRoute({ cwd = '', projectId = '', preferredRoute = 'auto' } = {}) {
+  const mode = ['auto', 'desktop', 'lan'].includes(preferredRoute) ? preferredRoute : 'auto';
+  const [metaCache] = await Promise.all([
+    fetchConversationServiceMetaMap(false),
+  ]);
+  const bridgeOnline = Boolean(metaCache.online);
+  const resolvedProj = resolveDesktopProjectForPath(cwd, projectId);
+  const isCliProject = String(projectId || '').trim() === 'default-cli-project';
+
+  if (mode === 'lan') {
+    return {
+      target: 'lan',
+      mode,
+      bridgeOnline,
+      reason: 'user_lan_mode',
+      reasonLabel: '本地引擎 · 设置固定',
+      matchedProjectId: resolvedProj.projectId || '',
+      matchedProjectName: resolvedProj.projectName || (cwd ? path.basename(cwd) : ''),
+      matchedWorkspacePath: resolvedProj.workspacePath || normalizePathForMatch(cwd),
+    };
+  }
+
+  if (!bridgeOnline) {
+    return {
+      target: 'lan',
+      mode,
+      bridgeOnline: false,
+      reason: 'desktop_offline',
+      reasonLabel: '本地引擎 · 桌面端离线',
+      matchedProjectId: resolvedProj.projectId || '',
+      matchedProjectName: resolvedProj.projectName || (cwd ? path.basename(cwd) : ''),
+      matchedWorkspacePath: resolvedProj.workspacePath || normalizePathForMatch(cwd),
+    };
+  }
+
+  if (mode === 'desktop') {
+    const labelName = resolvedProj.projectName || (cwd ? path.basename(cwd) : '桌面端');
+    return {
+      target: 'desktop',
+      mode,
+      bridgeOnline: true,
+      reason: resolvedProj.matched ? 'desktop_project_matched' : 'desktop_forced_online',
+      reasonLabel: resolvedProj.matched ? `同步桌面端 · ${labelName}` : '同步桌面端 · 未归属项目',
+      matchedProjectId: resolvedProj.projectId || '',
+      matchedProjectName: resolvedProj.projectName || '未归属项目',
+      matchedWorkspacePath: resolvedProj.workspacePath || normalizePathForMatch(cwd),
+    };
+  }
+
+  // mode === 'auto': Smart auto-detection
+  if (isCliProject) {
+    return {
+      target: 'lan',
+      mode,
+      bridgeOnline: true,
+      reason: 'cli_project',
+      reasonLabel: '本地引擎 · CLI 专属分组',
+      matchedProjectId: '',
+      matchedProjectName: 'CLI 会话',
+      matchedWorkspacePath: normalizePathForMatch(cwd),
+    };
+  }
+
+  if (resolvedProj.matched) {
+    return {
+      target: 'desktop',
+      mode,
+      bridgeOnline: true,
+      reason: 'desktop_project_matched',
+      reasonLabel: `同步桌面端 · ${resolvedProj.projectName}`,
+      matchedProjectId: resolvedProj.projectId,
+      matchedProjectName: resolvedProj.projectName,
+      matchedWorkspacePath: resolvedProj.workspacePath || normalizePathForMatch(cwd),
+    };
+  }
+
+  return {
+    target: 'lan',
+    mode,
+    bridgeOnline: true,
+    reason: 'unmapped_workspace',
+    reasonLabel: '本地引擎 · 未绑定桌面项目',
+    matchedProjectId: '',
+    matchedProjectName: cwd ? path.basename(cwd) : '',
+    matchedWorkspacePath: normalizePathForMatch(cwd),
+  };
+}
 
 function normalizeDesktopSteps(raw) {
   if (!raw) return [];
@@ -619,6 +778,9 @@ export function registerDesktopBridge({ address, csrfToken, projectId = '', conv
   if (!/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(String(address).trim())) {
     throw new Error('桥接地址仅允许本机回环地址');
   }
+  if (String(projectId || '').trim() === 'default-cli-project') {
+    return { ok: true, skipped: true, reason: 'cli_session_ignored' };
+  }
   const data = {
     address: String(address).trim(),
     csrfToken: String(csrfToken).trim(),
@@ -764,11 +926,49 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
   collectFromRoot(BRAIN_DIR, 'desktop');
   collectFromRoot(CLI_BRAIN_DIR, 'cli');
 
+  // Include freshly created desktop conversations whose brain/<id> directory has not materialized on disk yet
+  prunePendingCreatedConvs();
+  for (const [pidKey, pending] of pendingCreatedConvs.entries()) {
+    if (seenIds.has(pidKey) || swarmChildIds.has(pidKey) || btwIds.has(pidKey)) continue;
+    seenIds.add(pidKey);
+    candidateEntries.push({
+      id: pidKey,
+      dirPath: path.join(BRAIN_DIR, pidKey),
+      swarmDir: '',
+      hasSwarm: false,
+      sourceKind: 'desktop',
+      meta: metaMap.get(pidKey) || null,
+      sqlRec: sqlIdx.summaryById.get(pidKey) || null,
+      pending,
+    });
+  }
+  if (metaCache.online) {
+    const recentCutoffMs = Date.now() - 15 * 60 * 1000;
+    for (const [cid, meta] of metaMap.entries()) {
+      if (seenIds.has(cid) || swarmChildIds.has(cid) || btwIds.has(cid)) continue;
+      if (meta.parentConversationId || meta.projectId === 'default-cli-project') continue;
+      if (!includeArchived && meta.archived) continue;
+      const tMs = Math.max(parseValidMs(meta.updateTime), parseValidMs(meta.createTime));
+      if (meta.runState !== 'RUN_STATE_RUNNING' && tMs < recentCutoffMs) continue;
+      seenIds.add(cid);
+      candidateEntries.push({
+        id: cid,
+        dirPath: path.join(BRAIN_DIR, cid),
+        swarmDir: '',
+        hasSwarm: false,
+        sourceKind: 'desktop',
+        meta,
+        sqlRec: sqlIdx.summaryById.get(cid) || null,
+        pending: pendingCreatedConvs.get(cid) || null,
+      });
+    }
+  }
+
   let dirs = [];
   try {
     dirs = candidateEntries
       .map((entry) => {
-        const { id, dirPath, swarmDir, hasSwarm, sourceKind, meta, sqlRec } = entry;
+        const { id, dirPath, swarmDir, hasSwarm, sourceKind, meta, sqlRec, pending } = entry;
         const transcriptPath = path.join(dirPath, '.system_generated', 'logs', 'transcript.jsonl');
 
         let mtimeMs = 0;
@@ -817,12 +1017,12 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
           }
         }
 
-        for (const tStr of [meta?.updateTime, sqlRec?.lastModifiedTime, sqlRec?.lastUserInputTime]) {
+        for (const tStr of [meta?.updateTime, sqlRec?.lastModifiedTime, sqlRec?.lastUserInputTime, pending?.createdAt]) {
           const t = parseValidMs(tStr);
           if (t > mtimeMs) mtimeMs = t;
         }
         if (!mtimeMs) {
-          try { mtimeMs = fs.statSync(dirPath).mtimeMs; } catch {}
+          try { mtimeMs = fs.statSync(dirPath).mtimeMs; } catch { mtimeMs = Date.now(); }
         }
         return {
           id,
@@ -839,6 +1039,7 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
           transcriptSize,
           meta,
           sqlRec,
+          pending: pending || null,
         };
       })
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -855,8 +1056,9 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
 
     const meta = d.meta;
     const sqlRec = d.sqlRec;
-    let projectId = meta?.projectId || sqlRec?.projectId || 'outside-of-project';
-    const workspacePath = sqlRec?.workspacePath || sqlIdx.projectWorkspaceById.get(projectId) || '';
+    const pending = d.pending;
+    let projectId = meta?.projectId || sqlRec?.projectId || pending?.projectId || 'outside-of-project';
+    const workspacePath = sqlRec?.workspacePath || sqlIdx.projectWorkspaceById.get(projectId) || pending?.workspacePath || '';
     // Map CLI swarms back to their real workspace project when workspacePath matches a Desktop project
     if (projectId === 'default-cli-project' && workspacePath) {
       const normWs = workspacePath.replace(/\/+$/, '');
@@ -872,8 +1074,8 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
       || (workspacePath ? path.basename(workspacePath) : '')
       || (projectId === 'default-cli-project' ? '本地引擎' : projectId === 'outside-of-project' ? '未归属项目' : `项目 ${projectId.slice(0, 8)}`);
 
-    let title = meta?.title || sqlRec?.title || '';
-    let model = '';
+    let title = meta?.title || sqlRec?.title || pending?.title || '';
+    let model = pending?.model || '';
     let createdAt = meta?.createTime || sqlRec?.lastUserInputTime || new Date(d.mtimeMs).toISOString();
     let lastUserInputTime = sqlRec?.lastUserInputTime || createdAt;
     let lastStatus = 'DONE';
@@ -1073,11 +1275,9 @@ export async function getDesktopConversation(convId) {
   if (!UUID_RE.test(String(convId || ''))) {
     throw new Error('无效的桌面会话 ID');
   }
+  prunePendingCreatedConvs();
+  const pending = pendingCreatedConvs.get(convId) || null;
   const resolved = resolveBrainDir(convId);
-  if (!resolved) {
-    throw new Error('会话目录不存在');
-  }
-  const convDir = resolved.dir;
 
   const [metaCache, sqlIdx] = await Promise.all([
     fetchConversationServiceMetaMap(false),
@@ -1085,6 +1285,60 @@ export async function getDesktopConversation(convId) {
   ]);
   const meta = metaCache.map.get(convId) || null;
   const sqlRec = sqlIdx.summaryById.get(convId) || null;
+
+  if (!resolved) {
+    if (!pending && !meta && !sqlRec) {
+      throw new Error('会话目录不存在');
+    }
+    const projectId = meta?.projectId || sqlRec?.projectId || pending?.projectId || 'outside-of-project';
+    const workspacePath = sqlRec?.workspacePath || sqlIdx.projectWorkspaceById.get(projectId) || pending?.workspacePath || '';
+    const projectName = sqlIdx.projectNameById.get(projectId)
+      || pending?.projectName
+      || (workspacePath ? path.basename(workspacePath) : '')
+      || (projectId === 'outside-of-project' ? '未归属项目' : `项目 ${projectId.slice(0, 8)}`);
+    const rawTitle = meta?.title || sqlRec?.title || pending?.title || `桌面会话 ${convId.slice(0, 8)}`;
+    const resolvedTitle = translatePrismTitle(rawTitle);
+    const createdAt = meta?.createTime || pending?.createdAt || new Date().toISOString();
+    const updatedAt = meta?.updateTime || createdAt;
+    const isActive = meta ? meta.runState === 'RUN_STATE_RUNNING' : true;
+    const seedItems = pending?.promptText
+      ? [{
+        id: `d_seed_${convId}`,
+        type: 'user',
+        text: pending.promptText,
+        ts: Date.parse(createdAt) || Date.now(),
+        source: 'desktop',
+      }]
+      : [];
+    return {
+      id: convId,
+      title: resolvedTitle,
+      originalTitle: rawTitle !== resolvedTitle ? rawTitle : '',
+      model: pending?.model || '',
+      projectId,
+      projectName,
+      workspacePath,
+      stepCount: seedItems.length,
+      createdAt,
+      updatedAt,
+      lastUserInputTime: createdAt,
+      isActive,
+      hasPendingQuestion: false,
+      attentionState: isActive ? 'running' : 'idle',
+      pinned: Boolean(meta?.pinned),
+      starred: Boolean(meta?.starred),
+      archived: Boolean(meta?.archived),
+      parentConversationId: meta?.parentConversationId || '',
+      linkedLanSessionId: getLinkedLanSession(convId),
+      tokens: { input: 0, output: 0, cacheRead: 0 },
+      steps: [],
+      artifacts: [],
+      subagents: [],
+      swarm: null,
+      items: seedItems,
+    };
+  }
+  const convDir = resolved.dir;
 
   const projectId = meta?.projectId || sqlRec?.projectId || 'outside-of-project';
   const workspacePath = sqlRec?.workspacePath || sqlIdx.projectWorkspaceById.get(projectId) || '';
@@ -1387,6 +1641,21 @@ export async function getDesktopConversation(convId) {
     }
   }
 
+  if (items.length === 0 && pending?.promptText) {
+    items.push({
+      id: `d_seed_${convId}`,
+      type: 'user',
+      text: pending.promptText,
+      ts: Date.parse(pending.createdAt || 0) || Date.now(),
+      source: 'desktop',
+    });
+    if (!model && pending.model) model = pending.model;
+    if (!title && pending.title) title = pending.title;
+    isActive = true;
+  } else if (items.length > 0 && pending) {
+    pendingCreatedConvs.delete(convId);
+  }
+
   const annCache = loadAnnotationsCache();
   const cachedAnn = annCache[convId] || {};
   const pinned = metaCache.online && meta ? Boolean(meta.pinned) : Boolean(cachedAnn.pinned);
@@ -1559,38 +1828,144 @@ export async function getDesktopBridgeStatus() {
   }
 }
 
-export async function dispatchToDesktop({ title = '', model = 'pro', prompt = '', projectId = '' }) {
+function mapModelToDispatchTier(model = 'pro') {
+  const raw = String(model || 'pro').trim();
+  if (raw === 'flash_lite') return 'flash_lite';
+  if (/hydrogen|flash/i.test(raw)) return 'flash';
+  return 'pro';
+}
+
+export async function dispatchToDesktop({
+  title = '',
+  model = 'pro',
+  thoughtLevel = '',
+  prompt = '',
+  projectId = '',
+  cwd = '',
+  attachments = [],
+  fromConversationId = '',
+}) {
   const bridge = readBridgeData();
   if (!bridge) {
     return { ok: false, online: false, error: '桌面端派单桥接尚未登记，请改用内网 agy 会话。' };
   }
-  const text = String(prompt || '').trim();
-  if (!text) {
+  let text = String(prompt || '').trim();
+  if (!text && (!Array.isArray(attachments) || attachments.length === 0)) {
     return { ok: false, online: true, error: '请输入要派发给桌面端的任务内容' };
   }
-  // Map ACP model IDs cleanly to ConversationService tier if needed
-  let dispatchModel = String(model || 'pro').trim();
-  if (/hydrogen|flash/i.test(dispatchModel) && dispatchModel !== 'flash_lite') {
-    dispatchModel = 'flash';
-  } else if (!['pro', 'flash', 'flash_lite'].includes(dispatchModel)) {
-    dispatchModel = 'pro';
+
+  let effectiveProjectId = String(projectId || '').trim();
+  let effectiveCwd = String(cwd || '').trim();
+  let effectiveTitle = String(title || '').trim();
+
+  // If continuing an existing desktop conversation via dispatch, automatically package context
+  if (fromConversationId && UUID_RE.test(String(fromConversationId))) {
+    try {
+      const built = await buildHandoffPrompt(fromConversationId, text);
+      if (built?.prompt) text = built.prompt;
+      if (!effectiveCwd && built?.workspacePath) effectiveCwd = built.workspacePath;
+      const srcConv = await getDesktopConversation(fromConversationId).catch(() => null);
+      if (srcConv) {
+        if (!effectiveProjectId && srcConv.projectId) effectiveProjectId = srcConv.projectId;
+        if (!effectiveTitle && srcConv.title) effectiveTitle = `${srcConv.title}（续）`;
+      }
+    } catch {}
   }
-  try {
+
+  // Append uploaded attachment paths so Desktop Agent can inspect images/files directly
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    const attLines = attachments
+      .map((a) => a?.absPath || a?.path || '')
+      .filter(Boolean)
+      .map((p) => `- ${p}`);
+    if (attLines.length > 0) {
+      text = `${text}${text ? '\n\n' : ''}附带本地文件（可直接读取）：\n${attLines.join('\n')}`;
+    }
+  }
+
+  // Resolve target desktop project from explicit projectId or cwd
+  const resolvedProj = resolveDesktopProjectForPath(effectiveCwd, effectiveProjectId);
+  let targetProjectId = '';
+  if (resolvedProj.matched && resolvedProj.projectId && resolvedProj.projectId !== 'outside-of-project') {
+    targetProjectId = resolvedProj.projectId;
+  } else if (!effectiveCwd && !effectiveProjectId && bridge.projectId && bridge.projectId !== 'default-cli-project') {
+    targetProjectId = bridge.projectId;
+  }
+
+  // If user chose an unmapped local folder and forced desktop sync, include workspace hint cleanly
+  if (!resolvedProj.matched && effectiveCwd && !fromConversationId) {
+    text = `[目标工作目录: ${effectiveCwd}]\n\n${text}`;
+  }
+
+  const rawModel = String(model || 'pro').trim();
+  const tierFallback = mapModelToDispatchTier(rawModel);
+  const candidateModels = [];
+  if (rawModel) {
+    if (thoughtLevel && !/orchestrator/i.test(rawModel) && !['pro', 'flash', 'flash_lite'].includes(rawModel) && !/-(low|medium|high|xhigh)$/i.test(rawModel)) {
+      candidateModels.push(`${rawModel}-${thoughtLevel}`);
+    }
+    candidateModels.push(rawModel);
+  }
+  if (!candidateModels.includes(tierFallback)) candidateModels.push(tierFallback);
+
+  let res = null;
+  let usedModel = candidateModels[0] || 'pro';
+  let lastErr = null;
+  for (const candModel of candidateModels) {
     const payload = {
-      model: dispatchModel,
+      model: candModel,
       prompt: [{ text }],
       tags: ['antigravity-lan'],
     };
-    if (title) payload.title = title;
-    const pid = projectId && projectId !== 'outside-of-project' ? projectId : bridge.projectId;
-    if (pid) payload.projectId = pid;
-
-    const res = await callConversationService(bridge, 'CreateConversation', payload, 5000);
-    convServiceCache.fetchedAt = 0;
-    return { ok: true, online: true, conversation: res?.conversation || res };
-  } catch (err) {
-    return { ok: false, online: false, error: `桌面端当前离线或令牌已刷新：${err.message}` };
+    if (effectiveTitle) payload.title = effectiveTitle;
+    if (targetProjectId) payload.projectId = targetProjectId;
+    try {
+      res = await callConversationService(bridge, 'CreateConversation', payload, 6000);
+      usedModel = candModel;
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      // Only retry with fallback model if error looks like HTTP 400 / invalid argument (not offline/network error)
+      if (!/HTTP 400|invalid|model|argument/i.test(String(err?.message || ''))) {
+        break;
+      }
+    }
   }
+
+  if (lastErr || !res) {
+    return { ok: false, online: false, error: `桌面端当前离线或令牌已刷新：${lastErr?.message || '创建失败'}` };
+  }
+
+  convServiceCache.fetchedAt = 0;
+  const conv = res?.conversation || res || {};
+  const newId = String(conv.id || '').trim();
+  const finalProjectId = conv?.metadata?.projectId || targetProjectId || 'outside-of-project';
+  const finalProjInfo = resolveDesktopProjectForPath(effectiveCwd, finalProjectId);
+  const provisionalTitle = effectiveTitle || String(prompt || '').trim().replace(/\s+/g, ' ').slice(0, 60) || '新建桌面任务';
+  if (newId && UUID_RE.test(newId)) {
+    pendingCreatedConvs.set(newId, {
+      id: newId,
+      title: provisionalTitle,
+      model: usedModel,
+      projectId: finalProjectId,
+      projectName: finalProjInfo.projectName || (effectiveCwd ? path.basename(effectiveCwd) : '未归属项目'),
+      workspacePath: finalProjInfo.workspacePath || effectiveCwd || '',
+      promptText: String(prompt || '').trim() || text,
+      createdAt: conv?.metadata?.createTime || new Date().toISOString(),
+      expiresAt: Date.now() + 90 * 1000,
+    });
+  }
+  return {
+    ok: true,
+    online: true,
+    id: newId,
+    conversation: conv,
+    model: usedModel,
+    projectId: finalProjectId,
+    projectName: finalProjInfo.projectName || '',
+    workspacePath: finalProjInfo.workspacePath || effectiveCwd || '',
+  };
 }
 
 export async function updateDesktopConversation(convId, annotations, opts = {}) {
@@ -1623,7 +1998,7 @@ export function createDesktopWatcher(onChange) {
     const tp = path.join(dir, '.system_generated', 'logs', 'transcript.jsonl');
     const bp = path.join(dir, '.system_generated', 'swarm', 'board.jsonl');
     const mp = path.join(dir, '.system_generated', 'swarm', 'members.json');
-    let sig = '';
+    let sig = resolved ? 'dir|' : 'pending|';
     for (const f of [tp, bp, mp]) {
       try {
         const st = fs.statSync(f);
@@ -1664,7 +2039,7 @@ export function createDesktopWatcher(onChange) {
         clearInterval(timer);
         timer = null;
       }
-    }, 2000);
+    }, 1000);
   }
 
   return { watch, unwatch };

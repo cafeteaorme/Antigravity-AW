@@ -1,10 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 const SHARED_CONFIG_DIR = path.join(os.homedir(), '.config', 'antigravity-workbench');
 const SHARED_CONFIG_PATH = path.join(SHARED_CONFIG_DIR, 'config.json');
 const GRILL_CARDS_PATH = path.join(SHARED_CONFIG_DIR, 'grill-cards.json');
+const HANDOFFS_DIR = path.join(SHARED_CONFIG_DIR, 'handoffs');
+const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
+const HANDOFF_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 const PLUGINS_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins');
 const SKILLS_DIR = path.join(os.homedir(), '.gemini', 'config', 'skills');
 
@@ -95,11 +99,13 @@ export function loadSharedWorkbenchConfig() {
     const raw = JSON.parse(fs.readFileSync(SHARED_CONFIG_PATH, 'utf8'));
     if (!raw || typeof raw !== 'object') return base;
     return {
+      ...raw,
       version: 1,
       pinnedCommands: Array.isArray(raw.pinnedCommands) && raw.pinnedCommands.length ? raw.pinnedCommands : base.pinnedCommands,
       favoriteCapabilities: Array.isArray(raw.favoriteCapabilities) ? raw.favoriteCapabilities : base.favoriteCapabilities,
       customDescriptions: raw.customDescriptions && typeof raw.customDescriptions === 'object' ? raw.customDescriptions : {},
       promptTemplates: Array.isArray(raw.promptTemplates) ? raw.promptTemplates : base.promptTemplates,
+      pinnedWorkspaces: Array.isArray(raw.pinnedWorkspaces) ? raw.pinnedWorkspaces : [],
       uiPrefs: raw.uiPrefs && typeof raw.uiPrefs === 'object' ? raw.uiPrefs : base.uiPrefs,
     };
   } catch {
@@ -110,6 +116,7 @@ export function loadSharedWorkbenchConfig() {
 export function saveSharedWorkbenchConfig(patch = {}) {
   const cur = loadSharedWorkbenchConfig();
   const next = {
+    ...cur,
     version: 1,
     pinnedCommands: Array.isArray(patch.pinnedCommands) ? patch.pinnedCommands.slice(0, 12) : cur.pinnedCommands,
     favoriteCapabilities: Array.isArray(patch.favoriteCapabilities) ? patch.favoriteCapabilities.slice(0, 40) : cur.favoriteCapabilities,
@@ -117,6 +124,9 @@ export function saveSharedWorkbenchConfig(patch = {}) {
       ? { ...cur.customDescriptions, ...patch.customDescriptions }
       : cur.customDescriptions,
     promptTemplates: Array.isArray(patch.promptTemplates) ? patch.promptTemplates.slice(0, 50) : cur.promptTemplates,
+    pinnedWorkspaces: Array.isArray(patch.pinnedWorkspaces)
+      ? patch.pinnedWorkspaces.slice(0, 30)
+      : (Array.isArray(cur.pinnedWorkspaces) ? cur.pinnedWorkspaces : []),
     uiPrefs: patch.uiPrefs && typeof patch.uiPrefs === 'object' ? { ...cur.uiPrefs, ...patch.uiPrefs } : cur.uiPrefs,
   };
   if (!fs.existsSync(SHARED_CONFIG_DIR)) {
@@ -126,6 +136,124 @@ export function saveSharedWorkbenchConfig(patch = {}) {
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, SHARED_CONFIG_PATH);
   return next;
+}
+
+export function getSharedPinnedWorkspaces() {
+  try {
+    if (!fs.existsSync(SHARED_CONFIG_PATH)) return [];
+    const raw = JSON.parse(fs.readFileSync(SHARED_CONFIG_PATH, 'utf8'));
+    if (!Array.isArray(raw?.pinnedWorkspaces)) return [];
+    return raw.pinnedWorkspaces
+      .filter((w) => w && typeof w.path === 'string' && w.path.trim())
+      .map((w) => ({
+        name: String(w.name || path.basename(w.path) || w.path).trim(),
+        path: String(w.path).trim(),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function syncSharedPinnedWorkspaces(workspaces = []) {
+  if (!Array.isArray(workspaces)) return [];
+  const cleaned = workspaces
+    .filter((w) => w && typeof w.path === 'string' && w.path.trim())
+    .slice(0, 30)
+    .map((w) => ({
+      name: String(w.name || path.basename(w.path) || w.path).trim(),
+      path: String(w.path).trim(),
+    }));
+  try {
+    saveSharedWorkbenchConfig({ pinnedWorkspaces: cleaned });
+  } catch {}
+  return cleaned;
+}
+
+// --- Cross-Engine Atomic Handoff Exchange Box (~/.config/antigravity-workbench/handoffs/) ---
+
+export function pruneExpiredHandoffs(maxAgeMs = HANDOFF_TTL_MS) {
+  try {
+    if (!fs.existsSync(HANDOFFS_DIR)) return 0;
+    const now = Date.now();
+    let removed = 0;
+    for (const ent of fs.readdirSync(HANDOFFS_DIR, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+      const fp = path.join(HANDOFFS_DIR, ent.name);
+      try {
+        const st = fs.statSync(fp);
+        let ts = st.mtimeMs;
+        try {
+          const doc = JSON.parse(fs.readFileSync(fp, 'utf8'));
+          const parsed = Date.parse(doc?.createdAt || '');
+          if (Number.isFinite(parsed)) ts = parsed;
+        } catch {}
+        if (now - ts > maxAgeMs) {
+          fs.unlinkSync(fp);
+          removed += 1;
+        }
+      } catch {}
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
+export function createHandoffRecord({
+  fromEngine = 'antigravity',
+  toEngine = 'codex',
+  cwd = '',
+  title = '',
+  summary = '',
+  diffSnippet = '',
+  sourceId = '',
+} = {}) {
+  pruneExpiredHandoffs();
+  if (!fs.existsSync(HANDOFFS_DIR)) {
+    fs.mkdirSync(HANDOFFS_DIR, { recursive: true, mode: 0o700 });
+  }
+  const id = `ho_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  const record = {
+    id,
+    fromEngine: String(fromEngine || 'antigravity').trim() || 'antigravity',
+    toEngine: String(toEngine || 'codex').trim() || 'codex',
+    cwd: String(cwd || '').trim(),
+    title: String(title || '').trim().slice(0, 200),
+    summary: String(summary || '').trim().slice(0, 12000),
+    diffSnippet: String(diffSnippet || '').trim().slice(0, 8000),
+    sourceId: String(sourceId || '').trim(),
+    createdAt: new Date().toISOString(),
+  };
+  const fp = path.join(HANDOFFS_DIR, `${id}.json`);
+  const tmp = `${fp}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, fp);
+  return record;
+}
+
+export function readHandoffRecord(id) {
+  const safeId = String(id || '').trim();
+  if (!HANDOFF_ID_RE.test(safeId)) return null;
+  pruneExpiredHandoffs();
+  const fp = path.join(HANDOFFS_DIR, `${safeId}.json`);
+  try {
+    if (!fs.existsSync(fp)) return null;
+    const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    if (!raw || typeof raw !== 'object' || !raw.id) return null;
+    return {
+      id: String(raw.id),
+      fromEngine: String(raw.fromEngine || ''),
+      toEngine: String(raw.toEngine || ''),
+      cwd: String(raw.cwd || ''),
+      title: String(raw.title || ''),
+      summary: String(raw.summary || ''),
+      diffSnippet: String(raw.diffSnippet || ''),
+      sourceId: String(raw.sourceId || ''),
+      createdAt: String(raw.createdAt || ''),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function loadGrillCardsMap() {

@@ -1,6 +1,26 @@
-import { getConfig } from './config.mjs';
+import { getConfig, getNetworkAddresses } from './config.mjs';
 
 const PLACEHOLDER_SEGMENTS = new Set(['title', 'body', 'subtitle', 'content', '这里改成你自己的推送内容', '推送内容']);
+
+export function buildConvDeepLink(convId) {
+  const id = String(convId || '').trim();
+  if (!id) return '';
+  const cfg = getConfig();
+  let base = String(cfg.publicBaseUrl || process.env.AGY_LAN_PUBLIC_URL || '').trim();
+  if (!base) {
+    const port = Number(process.env.AGY_LAN_PORT || cfg.port || 8787);
+    const addrs = getNetworkAddresses(port);
+    base = addrs.tailscale?.[0]?.url || addrs.lan?.[0]?.url || '';
+  }
+  if (!/^https?:\/\//i.test(base)) return '';
+  try {
+    const u = new URL(base);
+    u.searchParams.set('conv', id);
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
 
 export function normalizeBarkEndpoint(rawUrl) {
   const trimmed = String(rawUrl || '').trim();
@@ -81,7 +101,7 @@ function buildBarkPayload({ title, body, group, sound, url, extraParams = {}, de
   return payload;
 }
 
-export async function sendBark({ title, body, group = 'Antigravity', url = '' }) {
+export async function sendBark({ title, body, group = 'Antigravity', url = '', convId = '' }) {
   const cfg = getConfig();
   const bark = cfg.bark || {};
   if (!bark.enabled || !bark.url) return { sent: false, reason: 'disabled' };
@@ -91,13 +111,15 @@ export async function sendBark({ title, body, group = 'Antigravity', url = '' })
     return { sent: false, reason: 'invalid_url' };
   }
 
+  const finalUrl = String(url || '').trim() || (convId ? buildConvDeepLink(convId) : '');
+
   try {
     const payload = buildBarkPayload({
       title,
       body,
       group,
       sound: bark.sound || 'bell',
-      url,
+      url: finalUrl,
       extraParams: target.extraParams,
       deviceKey: target.deviceKey,
       isPushApi: target.isPushApi,
