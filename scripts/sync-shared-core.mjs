@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
  * sync-shared-core.mjs — Byte-for-byte parity checker & sync tool for shared
- * frontend core modules across sibling antigravity-lan and codex-lan repos.
+ * core modules across sibling antigravity-lan, codex-lan, and zcode-lan repos
+ * (and their universal -Web editions).
  *
  * Usage:
  *   node scripts/sync-shared-core.mjs --check
- *   node scripts/sync-shared-core.mjs --sync --from antigravity|codex
+ *   node scripts/sync-shared-core.mjs --sync --from antigravity|codex|zcode
  */
 
 import crypto from 'node:crypto';
@@ -18,6 +19,7 @@ const CURRENT_ROOT = path.resolve(__dirname, '..');
 const PARENT_DIR = path.dirname(CURRENT_ROOT);
 
 const SHARED_FILES = [
+  'public/css/aw-unified-shell.css',
   'public/js/sfx.js',
   'public/js/spire-update-guard.js',
   'public/css/spire-update-guard.css',
@@ -31,37 +33,28 @@ const SHARED_FILES = [
 function resolveDefaultRepoDirs() {
   const curName = path.basename(CURRENT_ROOT).toLowerCase();
   const isUniversal = curName.endsWith('-web');
-  const agyCandidates = isUniversal
-    ? ['Antigravity-Web', 'antigravity-lan']
-    : ['antigravity-lan', 'Antigravity-Web'];
-  const codexCandidates = isUniversal
-    ? ['Codex-Web', 'codex-lan']
-    : ['codex-lan', 'Codex-Web'];
+  const map = {
+    antigravity: isUniversal ? ['Antigravity-Web', 'antigravity-lan'] : ['antigravity-lan', 'Antigravity-Web'],
+    codex: isUniversal ? ['Codex-Web', 'codex-lan'] : ['codex-lan', 'Codex-Web'],
+    zcode: isUniversal ? ['ZCode-Web', 'zcode-lan'] : ['zcode-lan', 'ZCode-Web'],
+  };
+  const envMap = {
+    antigravity: 'ANTIGRAVITY_REPO_DIR',
+    codex: 'CODEX_REPO_DIR',
+    zcode: 'ZCODE_REPO_DIR',
+  };
 
-  const pick = (envKey, candidates) => {
-    if (process.env[envKey]) return path.resolve(process.env[envKey]);
-    for (const name of candidates) {
-      const candidate = path.join(PARENT_DIR, name);
-      if (fs.existsSync(candidate)) return candidate;
+  const out = {};
+  for (const [key, candidates] of Object.entries(map)) {
+    const envVal = process.env[envMap[key]];
+    if (envVal) {
+      out[key] = path.resolve(envVal);
+      continue;
     }
-    return path.join(PARENT_DIR, candidates[0]);
-  };
-
-  return {
-    antigravity: pick('ANTIGRAVITY_REPO_DIR', agyCandidates),
-    codex: pick('CODEX_REPO_DIR', codexCandidates),
-  };
-}
-
-function printUsage() {
-  console.log([
-    'Usage:',
-    '  node scripts/sync-shared-core.mjs --check [--antigravity-dir <dir>] [--codex-dir <dir>]',
-    '  node scripts/sync-shared-core.mjs --sync --from antigravity|codex [--antigravity-dir <dir>] [--codex-dir <dir>]',
-    '',
-    'Managed shared files:',
-    ...SHARED_FILES.map((f) => `  - ${f}`),
-  ].join('\n'));
+    const found = candidates.map((n) => path.join(PARENT_DIR, n)).find((p) => fs.existsSync(p));
+    out[key] = found || path.join(PARENT_DIR, candidates[0]);
+  }
+  return out;
 }
 
 function parseArgs(argv) {
@@ -69,41 +62,28 @@ function parseArgs(argv) {
   const opts = {
     mode: '',
     from: '',
-    antigravityDir: defaults.antigravity,
-    codexDir: defaults.codex,
+    dirs: { ...defaults },
   };
-
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--check') {
-      opts.mode = 'check';
-    } else if (a === '--sync') {
-      opts.mode = 'sync';
-    } else if (a === '--from' && argv[i + 1]) {
-      opts.from = String(argv[++i]).trim().toLowerCase();
-    } else if (a.startsWith('--from=')) {
-      opts.from = a.slice('--from='.length).trim().toLowerCase();
-    } else if (a === '--antigravity-dir' && argv[i + 1]) {
-      opts.antigravityDir = path.resolve(argv[++i]);
-    } else if (a === '--codex-dir' && argv[i + 1]) {
-      opts.codexDir = path.resolve(argv[++i]);
-    } else if (a === '-h' || a === '--help') {
-      printUsage();
+    if (a === '--check') opts.mode = 'check';
+    else if (a === '--sync') opts.mode = 'sync';
+    else if (a === '--from' && argv[i + 1]) opts.from = String(argv[++i]).trim().toLowerCase();
+    else if (a.startsWith('--from=')) opts.from = a.slice('--from='.length).trim().toLowerCase();
+    else if (a === '--antigravity-dir' && argv[i + 1]) opts.dirs.antigravity = path.resolve(argv[++i]);
+    else if (a === '--codex-dir' && argv[i + 1]) opts.dirs.codex = path.resolve(argv[++i]);
+    else if (a === '--zcode-dir' && argv[i + 1]) opts.dirs.zcode = path.resolve(argv[++i]);
+    else if (a === '-h' || a === '--help') {
+      console.log('Usage:\n  node scripts/sync-shared-core.mjs --check\n  node scripts/sync-shared-core.mjs --sync --from antigravity|codex|zcode');
       process.exit(0);
-    } else {
-      console.error(`Unknown argument: ${a}`);
-      printUsage();
-      process.exit(1);
     }
   }
-
   if (!opts.mode) {
-    console.error('Error: specify --check or --sync --from antigravity|codex');
-    printUsage();
+    console.error('Error: specify --check or --sync --from antigravity|codex|zcode');
     process.exit(1);
   }
-  if (opts.mode === 'sync' && opts.from !== 'antigravity' && opts.from !== 'codex') {
-    console.error('Error: --sync requires --from antigravity or --from codex');
+  if (opts.mode === 'sync' && !['antigravity', 'codex', 'zcode'].includes(opts.from)) {
+    console.error('Error: --sync requires --from antigravity|codex|zcode');
     process.exit(1);
   }
   return opts;
@@ -113,127 +93,81 @@ function sha256Short(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
 }
 
-function describeFirstDiff(bufA, bufB) {
-  const linesA = bufA.toString('utf8').split(/\r?\n/);
-  const linesB = bufB.toString('utf8').split(/\r?\n/);
-  const max = Math.max(linesA.length, linesB.length);
-  for (let i = 0; i < max; i++) {
-    if (linesA[i] !== linesB[i]) {
-      const aPreview = linesA[i] === undefined ? '<EOF>' : linesA[i].trim().slice(0, 72);
-      const bPreview = linesB[i] === undefined ? '<EOF>' : linesB[i].trim().slice(0, 72);
-      return `line ${i + 1}: agy="${aPreview}" vs codex="${bPreview}"`;
-    }
-  }
-  return `line ending / byte mismatch (${bufA.length}B vs ${bufB.length}B)`;
+const opts = parseArgs(process.argv);
+const activeEngines = Object.entries(opts.dirs)
+  .filter(([, dir]) => fs.existsSync(dir))
+  .map(([k, dir]) => ({ key: k, dir }));
+
+if (activeEngines.length < 2) {
+  console.error('Error: fewer than 2 sibling AW repos found.');
+  process.exit(1);
 }
 
-function runCheck(opts) {
-  if (!fs.existsSync(opts.antigravityDir)) {
-    console.error(`FAIL (Fail-Closed): antigravity repo not found: ${opts.antigravityDir}`);
+if (opts.mode === 'sync') {
+  const src = activeEngines.find((e) => e.key === opts.from);
+  if (!src) {
+    console.error(`Error: source repo "${opts.from}" not found.`);
     process.exit(1);
   }
-  if (!fs.existsSync(opts.codexDir)) {
-    console.error(`FAIL (Fail-Closed): codex repo not found: ${opts.codexDir}`);
-    process.exit(1);
-  }
-
-  let scanned = 0;
-  const drifts = [];
-
-  for (const rel of SHARED_FILES) {
-    const agyPath = path.join(opts.antigravityDir, rel);
-    const codexPath = path.join(opts.codexDir, rel);
-    const hasAgy = fs.existsSync(agyPath);
-    const hasCodex = fs.existsSync(codexPath);
-
-    if (!hasAgy || !hasCodex) {
-      drifts.push({
-        rel,
-        reason: `missing in ${!hasAgy && !hasCodex ? 'both repos' : (!hasAgy ? 'antigravity' : 'codex')}`,
-      });
-      continue;
-    }
-
-    const bufA = fs.readFileSync(agyPath);
-    const bufB = fs.readFileSync(codexPath);
-    scanned++;
-
-    if (!bufA.equals(bufB)) {
-      drifts.push({
-        rel,
-        reason: `sha256 agy=${sha256Short(bufA)} (${bufA.length}B) != codex=${sha256Short(bufB)} (${bufB.length}B) | ${describeFirstDiff(bufA, bufB)}`,
-      });
-    }
-  }
-
-  if (scanned === 0 || scanned !== SHARED_FILES.length - drifts.filter((d) => d.reason.startsWith('missing')).length) {
-    console.error('FAIL (Fail-Closed): scanned === 0 or incomplete scan.');
-    process.exit(1);
-  }
-
-  if (drifts.length > 0) {
-    console.error(`FAIL: Shared core drift detected (${drifts.length}/${SHARED_FILES.length} files differ):`);
-    for (const d of drifts) {
-      console.error(`  - ${d.rel}: ${d.reason}`);
-    }
-    console.error('Run `node scripts/sync-shared-core.mjs --sync --from antigravity|codex` to unify.');
-    process.exit(1);
-  }
-
-  console.log(`PASS: All ${scanned} shared core files are byte-for-byte identical.`);
-  for (const rel of SHARED_FILES) {
-    const buf = fs.readFileSync(path.join(opts.antigravityDir, rel));
-    console.log(`  [OK] ${rel} (${buf.length}B, sha256:${sha256Short(buf)})`);
-  }
-}
-
-function runSync(opts) {
-  const srcDir = opts.from === 'antigravity' ? opts.antigravityDir : opts.codexDir;
-  const dstDir = opts.from === 'antigravity' ? opts.codexDir : opts.antigravityDir;
-  const dstLabel = opts.from === 'antigravity' ? 'codex' : 'antigravity';
-
-  if (!fs.existsSync(srcDir)) {
-    console.error(`FAIL: source repo not found: ${srcDir}`);
-    process.exit(1);
-  }
-  if (!fs.existsSync(dstDir)) {
-    console.error(`FAIL: destination repo not found: ${dstDir}`);
-    process.exit(1);
-  }
-
   let copied = 0;
-  let unchanged = 0;
-
   for (const rel of SHARED_FILES) {
-    const srcPath = path.join(srcDir, rel);
-    const dstPath = path.join(dstDir, rel);
+    const srcPath = path.join(src.dir, rel);
     if (!fs.existsSync(srcPath)) {
-      console.error(`FAIL: source file missing: ${srcPath}`);
+      console.error(`Error: missing source file ${srcPath}`);
       process.exit(1);
     }
+    const buf = fs.readFileSync(srcPath);
+    for (const dst of activeEngines) {
+      if (dst.key === src.key) continue;
+      const dstPath = path.join(dst.dir, rel);
+      fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+      const prev = fs.existsSync(dstPath) ? fs.readFileSync(dstPath) : null;
+      if (!prev || !prev.equals(buf)) {
+        fs.writeFileSync(dstPath, buf);
+        copied += 1;
+        console.log(`  [SYNC] ${src.key} -> ${dst.key}: ${rel} (${buf.length}B, sha256:${sha256Short(buf)})`);
+      }
+    }
+  }
+  console.log(`SYNC COMPLETE: ${copied} file update(s) across ${activeEngines.map((e) => e.key).join(', ')}.`);
+  process.exit(0);
+}
 
-    const srcBuf = fs.readFileSync(srcPath);
-    const dstBuf = fs.existsSync(dstPath) ? fs.readFileSync(dstPath) : null;
-    if (dstBuf && srcBuf.equals(dstBuf)) {
-      unchanged++;
+// --check mode
+const base = activeEngines[0];
+let failures = 0;
+console.log(`Checking ${SHARED_FILES.length} shared core files across [${activeEngines.map((e) => e.key).join(', ')}]...`);
+for (const rel of SHARED_FILES) {
+  const basePath = path.join(base.dir, rel);
+  if (!fs.existsSync(basePath)) {
+    console.error(`  [MISSING] ${base.key}: ${rel}`);
+    failures += 1;
+    continue;
+  }
+  const baseBuf = fs.readFileSync(basePath);
+  let allMatch = true;
+  for (const peer of activeEngines.slice(1)) {
+    const peerPath = path.join(peer.dir, rel);
+    if (!fs.existsSync(peerPath)) {
+      console.error(`  [MISSING] ${peer.key}: ${rel}`);
+      failures += 1;
+      allMatch = false;
       continue;
     }
-
-    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
-    fs.writeFileSync(dstPath, srcBuf);
-    const st = fs.statSync(srcPath);
-    fs.chmodSync(dstPath, st.mode & 0o777);
-    copied++;
-    console.log(`  [SYNC] ${rel} (${opts.from} -> ${dstLabel}, ${srcBuf.length}B, sha256:${sha256Short(srcBuf)})`);
+    const peerBuf = fs.readFileSync(peerPath);
+    if (!baseBuf.equals(peerBuf)) {
+      console.error(`  [DRIFT] ${rel}: ${base.key}(${sha256Short(baseBuf)}) != ${peer.key}(${sha256Short(peerBuf)})`);
+      failures += 1;
+      allMatch = false;
+    }
   }
-
-  console.log(`Synced from ${opts.from} -> ${dstLabel}: ${copied} updated, ${unchanged} already identical.`);
-  runCheck(opts);
+  if (allMatch) {
+    console.log(`  [OK] ${rel} (${baseBuf.length}B, sha256:${sha256Short(baseBuf)})`);
+  }
 }
 
-const opts = parseArgs(process.argv);
-if (opts.mode === 'check') {
-  runCheck(opts);
-} else {
-  runSync(opts);
+if (failures > 0) {
+  console.error(`FAIL: ${failures} drift/missing issue(s) found.`);
+  process.exit(1);
 }
+console.log(`PASS: All ${SHARED_FILES.length} shared core files are byte-for-byte identical across ${activeEngines.length} repos.`);

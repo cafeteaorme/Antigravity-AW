@@ -1,7 +1,8 @@
-const CACHE = 'agy-lan-v2.15.2';
+const CACHE = 'agy-lan-v2.16.0';
 const SHELL = [
   './',
   './css/app.css',
+  './css/aw-unified-shell.css',
   './css/spire-update-guard.css',
   './js/icons.js',
   './js/qr-svg.js',

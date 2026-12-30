@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-palette="obsidian" data-theme="dark" data-ui-style="pokespire" data-motion-tier="flagship">
+<html lang="zh-CN" data-engine="antigravity" data-palette="obsidian" data-theme="dark" data-ui-style="pokespire" data-motion-tier="flagship">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
@@ -12,6 +12,7 @@
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="icon-192.png" />
   <link rel="stylesheet" href="css/app.css" />
+  <link rel="stylesheet" href="css/aw-unified-shell.css" />
   <link rel="stylesheet" href="css/spire-update-guard.css" />
 </head>
 <body>
@@ -52,7 +53,7 @@
               <span class="brand-title">Antigravity AW</span>
               <span id="brandNewBadge" class="brand-new-badge hidden" aria-hidden="true">NEW</span>
             </button>
-            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.15.2</button>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.16.0</button>
           </div>
           <div class="brand-right-actions">
             <button id="dispatchDesktopBtn" type="button" class="icon-btn sidebar-compact-btn hidden" title="向桌面端派单"></button>
@@ -219,12 +220,12 @@
     <aside id="rightPane" class="right-pane collapsed">
       <div class="right-head">
         <div class="seg-tabs seg-4" data-sliding-tabs="1" style="flex:1;">
-          <button id="rightTabFiles" class="seg-tab active"></button>
-          <button id="rightTabArtifacts" class="seg-tab"></button>
-          <button id="rightTabSubagents" class="seg-tab"></button>
-          <button id="rightTabBtw" class="seg-tab"></button>
+          <button id="rightTabFiles" type="button" class="seg-tab active" title="工作区文件与 Git 变更"></button>
+          <button id="rightTabArtifacts" type="button" class="seg-tab" title="工具与产物"></button>
+          <button id="rightTabSubagents" type="button" class="seg-tab" title="任务与状态（子代理 / Swarm）"></button>
+          <button id="rightTabBtw" type="button" class="seg-tab" title="旁路提问 (BTW)"></button>
         </div>
-        <button id="closeRightBtn" class="icon-btn" title="关闭面板"></button>
+        <button id="closeRightBtn" type="button" class="icon-btn" title="关闭面板" aria-label="关闭右侧面板"></button>
       </div>
       <div id="rightBody" class="right-body"></div>
       <div id="rightBtwComposer" class="right-btw-composer hidden">

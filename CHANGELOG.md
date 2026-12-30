@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.16.0] - 2026-12-31
+
+### Added & Unified（AW Unified Shell v1 · 三端统一壳层基准）
+- 新增共享样式层 `public/css/aw-unified-shell.css` 与三仓 `sync-shared-core.mjs` 9 文件字节级同步校验；对齐右侧抽屉 4 格统一标签（`文件 / 产物 / 任务 / BTW`）。
+
 ## [2.15.2] - 2026-12-31
 
 ### Fixed & Added（发图 502/413 治本 · 桌面桥接防毒化 · 三端互跳 · 移动端配对/缩略图）

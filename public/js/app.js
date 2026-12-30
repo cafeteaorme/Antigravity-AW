@@ -20,7 +20,7 @@ import {
 
 const $ = (id) => document.getElementById(id);
 
-const APP_VERSION = '2.15.2';
+const APP_VERSION = '2.16.0';
 let activeNavSeq = 0;
 let desktopListSeq = 0;
 let modalRenderSeq = 0;
@@ -730,8 +730,8 @@ function hydrateStaticIcons() {
   $('sidebarSortBtn').insertAdjacentHTML('beforeend', ico('chevronDown', 'ico-xs'));
   $('rightTabFiles').innerHTML = `${ico('folder', 'ico-sm')}<span>文件</span>`;
   $('rightTabArtifacts').innerHTML = `${ico('box', 'ico-sm')}<span>产物</span>`;
-  $('rightTabSubagents').innerHTML = `${ico('cpu', 'ico-sm')}<span>子任务</span>`;
-  $('rightTabBtw').innerHTML = `${ico('sparkles', 'ico-sm')}<span>旁路</span>`;
+  $('rightTabSubagents').innerHTML = `${ico('cpu', 'ico-sm')}<span>任务</span>`;
+  $('rightTabBtw').innerHTML = `${ico('sparkles', 'ico-sm')}<span>BTW</span>`;
   $('chatSearchIconSlot').innerHTML = ico('search', 'ico-xs');
   $('chatSearchPrev').innerHTML = ico('chevronUp', 'ico-xs');
   $('chatSearchNext').innerHTML = ico('chevronDown', 'ico-xs');
@@ -7000,7 +7000,7 @@ function renderRightPane() {
   $('rightTabBtw').classList.toggle('active', state.rightTab === 'btw');
   const activeSubs = getActiveSubagentsList();
   const subCount = activeSubs.length;
-  $('rightTabSubagents').innerHTML = `${ico('cpu', 'ico-sm')}<span>子任务${subCount ? ` (${subCount})` : ''}</span>`;
+  $('rightTabSubagents').innerHTML = `${ico('cpu', 'ico-sm')}<span>任务${subCount ? ` (${subCount})` : ''}</span>`;
   syncBtwTriggerUi();
   const body = $('rightBody');
   const btwComposer = $('rightBtwComposer');

@@ -1,0 +1,255 @@
+/* ==========================================================================
+   AW Unified Shell v1 — Shared Cross-Engine Layout & Visual Parity Layer
+   Managed by scripts/sync-shared-core.mjs (Antigravity / Codex / ZCode)
+   ========================================================================== */
+
+/* 1. Subtle Engine Identity Accent (ONLY on default obsidian palette;
+      manual theme/palette choices override all three engines identically) */
+html[data-palette="obsidian"][data-engine="codex"] {
+  --accent: #10b981;
+  --accent-hover: #34d399;
+  --accent-text: #6ee7b7;
+  --accent-soft: rgba(16, 185, 129, 0.14);
+  --accent-border: rgba(16, 185, 129, 0.36);
+}
+html[data-palette="obsidian"][data-theme="light"][data-engine="codex"] {
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-text: #047857;
+  --accent-soft: rgba(5, 150, 105, 0.12);
+  --accent-border: rgba(5, 150, 105, 0.32);
+}
+
+html[data-palette="obsidian"][data-engine="zcode"] {
+  --accent: #8b5cf6;
+  --accent-hover: #a78bfa;
+  --accent-text: #c4b5fd;
+  --accent-soft: rgba(139, 92, 246, 0.15);
+  --accent-border: rgba(139, 92, 246, 0.38);
+}
+html[data-palette="obsidian"][data-theme="light"][data-engine="zcode"] {
+  --accent: #7c3aed;
+  --accent-hover: #6d28d9;
+  --accent-text: #6d28d9;
+  --accent-soft: rgba(124, 58, 237, 0.11);
+  --accent-border: rgba(124, 58, 237, 0.30);
+}
+
+/* 2. Unified Sidebar Search Box with Embedded Global Search Trigger */
+.search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.search-box .search-global-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .search-box .search-global-btn:hover {
+    background: var(--bg-hover);
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+  }
+}
+@media (pointer: coarse) {
+  .search-box .search-global-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+/* 3. Unified Topbar Restraint & Left Back-to-Parent Slot */
+.topbar > #backParentBtn {
+  flex-shrink: 0;
+}
+.topbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* 4. Unified Right Drawer 4-Tab Header & Collapsible Section Cards */
+.right-head .seg-tabs.seg-4 .seg-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  padding: 6px 4px;
+}
+@media (pointer: coarse) {
+  .right-head .seg-tabs.seg-4 .seg-tab {
+    min-height: 44px;
+  }
+}
+
+.aw-section-details {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-input);
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+.aw-section-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.aw-section-summary::-webkit-details-marker {
+  display: none;
+}
+.aw-section-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.aw-section-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--bg-hover);
+}
+.aw-section-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aw-git-summary-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.aw-git-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.aw-git-branch {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 5. Unified Composer Quick Bar & Single Compact Safety/Policy Popover */
+.composer-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.composer-controls-unified {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.composer-controls-unified::-webkit-scrollbar {
+  display: none;
+}
+.composer-policy-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.composer-policy-trigger.is-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+@media (hover: hover) and (pointer: fine) {
+  .composer-policy-trigger:hover {
+    border-color: var(--accent-border);
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+}
+@media (pointer: coarse) {
+  .composer-policy-trigger {
+    min-height: 44px;
+    padding: 0 11px;
+  }
+}
+
+.aw-policy-group-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  padding: 6px 8px 4px;
+  letter-spacing: 0.02em;
+}
+.aw-policy-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 6px 4px;
+}
+
+/* 6. Unified Magazine Editorial Assistant Flow (matches Antigravity baseline) */
+.aw-editorial-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.aw-editorial-model {
+  padding: 1px 7px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-soft);
+  font-size: 12px;
+}
