@@ -127,12 +127,21 @@ function broadcastSse(payload) {
   }
 }
 
+let sessionsListCache = { ts: 0, promise: null, data: null };
+function invalidateSessionsListCache() {
+  sessionsListCache = { ts: 0, promise: null, data: null };
+}
+
 acp.on('event', (ev) => {
+  if (ev && (ev.type === 'session_status' || ev.type === 'session_created' || ev.type === 'session_deleted' || ev.type === 'permission_request' || ev.type === 'permission_resolved' || ev.type === 'turn_done')) {
+    invalidateSessionsListCache();
+  }
   broadcastSse(ev);
 });
 
 const desktopWatcher = createDesktopWatcher(
   ({ convId }) => {
+    invalidateSessionsListCache();
     if (sseClients.size > 0) {
       broadcastSse({ type: 'desktop_conversation_updated', conversationId: convId, ts: Date.now() });
     }
@@ -1074,9 +1083,12 @@ async function handleApi(req, res, urlObj) {
     });
   }
 
-  if (p === '/api/settings' && method === 'GET') {
+  if ((p === '/api/settings' || p === '/api/config') && method === 'GET') {
     const catalog = acp.getModelCatalog();
     return sendJson(res, 200, {
+      ok: true,
+      version: `v${APP_VERSION}`,
+      build: SERVER_BUILD_HASH,
       config: getPublicConfig(),
       devices: listActiveDevices(authSession.id),
       network: getNetworkAddresses(PORT),
@@ -1290,83 +1302,99 @@ async function handleApi(req, res, urlObj) {
 
   // --- Module A: ACP Sessions ---
   if (p === '/api/sessions' && method === 'GET') {
-    const [rawSessions, deskSnap] = await Promise.all([
-      acp.listSavedSessions(),
-      getDesktopMetaSnapshot().catch(() => ({ metaMap: new Map(), online: false, sqlIdx: { summaryById: new Map() } })),
-    ]);
-    const annCache = loadAnnotationsCache();
-    const links = loadHandoffLinks();
-    const sessions = rawSessions.map((s) => {
-      const ann = annCache[s.sessionId] || {};
-      const deskMeta = deskSnap.metaMap.get(s.sessionId) || null;
-      const sqlRec = deskSnap.sqlIdx?.summaryById?.get(s.sessionId) || null;
-      const isLiveLan = s.status === 'running' || s.status === 'awaiting_permission';
-      const swSnap = getBrainSwarmSnapshot(s.sessionId, { parentRunning: isLiveLan });
+    const force = urlObj.searchParams.get('force') === '1' || urlObj.searchParams.get('fresh') === '1';
+    const now = Date.now();
+    if (!force && sessionsListCache.data && now - sessionsListCache.ts < 2000) {
+      return sendJson(res, 200, sessionsListCache.data);
+    }
+    if (!force && sessionsListCache.promise) {
+      return sendJson(res, 200, await sessionsListCache.promise);
+    }
+    const buildPromise = (async () => {
+      const [rawSessions, deskSnap] = await Promise.all([
+        acp.listSavedSessions(),
+        getDesktopMetaSnapshot().catch(() => ({ metaMap: new Map(), online: false, sqlIdx: { summaryById: new Map() } })),
+      ]);
+      const annCache = loadAnnotationsCache();
+      const links = loadHandoffLinks();
+      const sessions = rawSessions.map((s) => {
+        const ann = annCache[s.sessionId] || {};
+        const deskMeta = deskSnap.metaMap.get(s.sessionId) || null;
+        const sqlRec = deskSnap.sqlIdx?.summaryById?.get(s.sessionId) || null;
+        const isLiveLan = s.status === 'running' || s.status === 'awaiting_permission';
+        const swSnap = getBrainSwarmSnapshot(s.sessionId, { parentRunning: isLiveLan });
 
-      const rawLanTitle = (ann.titleManual && ann.title)
-        || (deskSnap.online && deskMeta?.title)
-        || sqlRec?.title
-        || swSnap?.summary?.title
-        || (!s.titleIsProvisional ? s.title : '')
-        || ann.title
-        || s.title;
-      if (s.loaded && rawLanTitle && rawLanTitle !== s.title && !/^新对话|^\(未命名会话\)/.test(rawLanTitle)) {
-        acp.syncAuthoritativeTitle(s.sessionId, rawLanTitle);
-      }
-      const zhLanTitle = translatePrismTitle(rawLanTitle);
-
-      let modelId = s.modelId || '';
-      let hasPendingQuestion = Boolean(s.hasPendingQuestion);
-      let lastFinishedAt = s.lastFinishedAt || '';
-      if (!s.loaded || !modelId || !lastFinishedAt) {
-        const tailMeta = peekBrainTranscriptMeta(s.sessionId);
-        if (!modelId && tailMeta.model) modelId = tailMeta.model;
-        if (!s.loaded && tailMeta.hasPendingQuestion) hasPendingQuestion = true;
-        if (!lastFinishedAt && !isLiveLan && tailMeta.lastResponseMs > 0) {
-          lastFinishedAt = new Date(tailMeta.lastResponseMs).toISOString();
+        const rawLanTitle = (ann.titleManual && ann.title)
+          || (deskSnap.online && deskMeta?.title)
+          || sqlRec?.title
+          || swSnap?.summary?.title
+          || (!s.titleIsProvisional ? s.title : '')
+          || ann.title
+          || s.title;
+        if (s.loaded && rawLanTitle && rawLanTitle !== s.title && !/^新对话|^\(未命名会话\)/.test(rawLanTitle)) {
+          acp.syncAuthoritativeTitle(s.sessionId, rawLanTitle);
         }
-      }
-      const attentionState = s.status === 'awaiting_permission'
-        ? 'awaiting_permission'
-        : s.status === 'running'
-          ? 'running'
-          : hasPendingQuestion
-            ? 'awaiting_confirm'
-            : 'idle';
+        const zhLanTitle = translatePrismTitle(rawLanTitle);
 
-      const pinned = deskSnap.online && deskMeta ? Boolean(deskMeta.pinned) : Boolean(ann.pinned);
-      const starred = deskSnap.online && deskMeta ? Boolean(deskMeta.starred) : Boolean(ann.starred);
-      const archived = deskSnap.online && deskMeta
-        ? Boolean(deskMeta.archived)
-        : (typeof ann.archived === 'boolean' ? ann.archived : Boolean(sqlRec?.archivedFromDb));
+        let modelId = s.modelId || '';
+        let hasPendingQuestion = Boolean(s.hasPendingQuestion);
+        let lastFinishedAt = s.lastFinishedAt || '';
+        if (!s.loaded || !modelId || !lastFinishedAt) {
+          const tailMeta = peekBrainTranscriptMeta(s.sessionId);
+          if (!modelId && tailMeta.model) modelId = tailMeta.model;
+          if (!s.loaded && tailMeta.hasPendingQuestion) hasPendingQuestion = true;
+          if (!lastFinishedAt && !isLiveLan && tailMeta.lastResponseMs > 0) {
+            lastFinishedAt = new Date(tailMeta.lastResponseMs).toISOString();
+          }
+        }
+        const attentionState = s.status === 'awaiting_permission'
+          ? 'awaiting_permission'
+          : s.status === 'running'
+            ? 'running'
+            : hasPendingQuestion
+              ? 'awaiting_confirm'
+              : 'idle';
 
-      return {
-        ...s,
-        title: zhLanTitle,
-        originalTitle: rawLanTitle !== zhLanTitle ? rawLanTitle : '',
-        modelId,
-        lastFinishedAt,
-        completedAt: lastFinishedAt,
-        lastActivityMs: Number(s.lastActivityMs || Date.parse(s.lastActivityAt || s.updatedAt || '') || 0),
-        hasPendingQuestion,
-        pendingPermissionCount: Number(s.pendingPermissionCount || 0),
-        attentionState,
-        pinned,
-        starred,
-        archived,
-        linkedDesktopId: links.lanToDesktop[s.sessionId] || '',
-        hasSwarm: Boolean(swSnap),
-        swarmSummary: swSnap ? {
-          ...swSnap.summary,
-          isLive: Boolean(swSnap.isLive),
-          source: swSnap.source,
-        } : null,
+        const pinned = deskSnap.online && deskMeta ? Boolean(deskMeta.pinned) : Boolean(ann.pinned);
+        const starred = deskSnap.online && deskMeta ? Boolean(deskMeta.starred) : Boolean(ann.starred);
+        const archived = deskSnap.online && deskMeta
+          ? Boolean(deskMeta.archived)
+          : (typeof ann.archived === 'boolean' ? ann.archived : Boolean(sqlRec?.archivedFromDb));
+
+        return {
+          ...s,
+          title: zhLanTitle,
+          originalTitle: rawLanTitle !== zhLanTitle ? rawLanTitle : '',
+          modelId,
+          lastFinishedAt,
+          completedAt: lastFinishedAt,
+          lastActivityMs: Number(s.lastActivityMs || Date.parse(s.lastActivityAt || s.updatedAt || '') || 0),
+          hasPendingQuestion,
+          pendingPermissionCount: Number(s.pendingPermissionCount || 0),
+          attentionState,
+          pinned,
+          starred,
+          archived,
+          linkedDesktopId: links.lanToDesktop[s.sessionId] || '',
+          hasSwarm: Boolean(swSnap),
+          swarmSummary: swSnap ? {
+            ...swSnap.summary,
+            isLive: Boolean(swSnap.isLive),
+            source: swSnap.source,
+          } : null,
+        };
+      });
+      const payload = {
+        sessions,
+        pendingPermissions: acp.getAllPendingPermissions(),
       };
+      sessionsListCache = { ts: Date.now(), promise: null, data: payload };
+      return payload;
+    })().finally(() => {
+      if (sessionsListCache.promise === buildPromise) sessionsListCache.promise = null;
     });
-    return sendJson(res, 200, {
-      sessions,
-      pendingPermissions: acp.getAllPendingPermissions(),
-    });
+    sessionsListCache.promise = buildPromise;
+    return sendJson(res, 200, await buildPromise);
   }
 
   if (p === '/api/sessions' && method === 'POST') {
@@ -1378,6 +1406,7 @@ async function handleApi(req, res, urlObj) {
       modelId: body.modelId,
       thoughtLevel: body.thoughtLevel,
     });
+    invalidateSessionsListCache();
     return sendJson(res, 200, { ok: true, session });
   }
 

@@ -6163,35 +6163,7 @@ mark.chat-search-hit.is-current {
   }
 }
 
-/* --- v2.10.0 Dual-Engine Peer Switch Pill & Incoming Handoff Banner --- */
-.peer-switch-pill {
-  width: 100%;
-  min-height: 36px;
-  padding: 6px 10px;
-  border-radius: 11px;
-  border: 1px solid var(--border);
-  background: var(--bg-input);
-  color: var(--text);
-  font: inherit;
-  font-size: 12.5px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  cursor: pointer;
-  text-align: left;
-  transition: border-color 0.16s ease, background-color 0.16s ease;
-}
-
-.peer-switch-pill.is-pending {
-  border-color: var(--confirm-border);
-  background: var(--warn-soft);
-}
-
-.peer-switch-pill.is-offline {
-  opacity: 0.72;
-}
-
+/* --- Incoming Handoff Banner --- */
 .peer-switch-left {
   display: inline-flex;
   align-items: center;
@@ -6351,10 +6323,6 @@ mark.chat-search-hit.is-current {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .peer-switch-pill:hover {
-    border-color: var(--accent-border);
-    background: var(--bg-hover);
-  }
   .handoff-banner-close:hover {
     background: var(--bg-hover);
     color: var(--text);
@@ -6362,10 +6330,6 @@ mark.chat-search-hit.is-current {
 }
 
 @media (pointer: coarse) {
-  .peer-switch-pill {
-    min-height: 44px;
-    padding: 8px 11px;
-  }
   .handoff-banner-close {
     min-width: 44px;
     min-height: 44px;

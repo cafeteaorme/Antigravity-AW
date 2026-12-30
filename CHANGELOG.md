@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.16.1] - 2026-12-31
+
+### Fixed & Perf（列表缓存 · 统一诊断路由 · 冗余样式清理）
+- `GET /api/sessions` 新增 2 秒短缓存与单飞并发合并（状态事件/创建/本地变更立即失效，支持 `?force=1`），将高频列表拉取降至毫秒级。
+- 补齐 `GET /api/config` 统一配置与版本诊断路由（与 Codex / ZCode 三端接口一致）。
+- 清理已废弃的 `.peer-switch-pill` 冗余样式规则。
+
 ## [2.16.0] - 2026-12-31
 
 ### Added & Unified（AW Unified Shell v1 · 三端统一壳层基准）

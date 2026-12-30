@@ -20,7 +20,7 @@ import {
 
 const $ = (id) => document.getElementById(id);
 
-const APP_VERSION = '2.16.0';
+const APP_VERSION = '2.16.1';
 let activeNavSeq = 0;
 let desktopListSeq = 0;
 let modalRenderSeq = 0;
