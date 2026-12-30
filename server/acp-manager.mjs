@@ -15,6 +15,7 @@ import {
 import { sendBark } from './notify.mjs';
 import { isQuestionToolName, parseAskQuestionPayload, isAcpQuestionEcho } from './question-parser.mjs';
 import { translatePrismTool } from './prism-i18n.mjs';
+import { getMimeType, resolveAttachmentUploadPath } from './workspace.mjs';
 
 const HOME = os.homedir();
 const DEFAULT_AGY_PATHS = [
@@ -113,16 +114,365 @@ function extractStepsFromToolArgs(args) {
   return normalizeStepsList(obj.steps || obj.entries || null);
 }
 
-function computeSessionModelId(sess) {
+const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_SUFFIX_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i;
+const EFFORT_LABEL_MAP = {
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra',
+  max: 'Max',
+};
+
+const MODEL_SLUG_ALIASES = {
+  'gemini-4-helium': 'gemini-helium',
+};
+
+const FALLBACK_MODELS_CATALOG = [
+  { id: 'gemini-4-neon', name: 'Gemini Neon', groupKey: 'gemini', thoughtLevels: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-4-carbon', name: 'Gemini Carbon', groupKey: 'gemini', thoughtLevels: ['low', 'medium', 'high'] },
+  { id: 'gemini-helium', name: 'Gemini Helium', groupKey: 'gemini', thoughtLevels: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-4-hydrogen', name: 'Gemini Hydrogen', groupKey: 'gemini', thoughtLevels: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', groupKey: 'gemini', thoughtLevels: [] },
+  { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', groupKey: 'gemini', thoughtLevels: [] },
+  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', groupKey: 'claude', thoughtLevels: ['low', 'medium', 'high'] },
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', groupKey: 'claude', thoughtLevels: ['low', 'medium', 'high'] },
+];
+
+export function normalizeModelSlugAlias(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const lower = s.toLowerCase();
+  if (MODEL_SLUG_ALIASES[lower]) return MODEL_SLUG_ALIASES[lower];
+  const m = lower.match(EFFORT_SUFFIX_RE);
+  if (m && MODEL_SLUG_ALIASES[m[1]]) {
+    return `${MODEL_SLUG_ALIASES[m[1]]}-${m[2].toLowerCase()}`;
+  }
+  return s;
+}
+
+export function parseCompositeModelId(raw = '') {
+  const s = normalizeModelSlugAlias(raw);
+  if (!s) return { baseModelId: '', thoughtLevel: '' };
+  if (/orchestrator/i.test(s)) return { baseModelId: s, thoughtLevel: '' };
+  const m = s.match(EFFORT_SUFFIX_RE);
+  if (m) return { baseModelId: m[1], thoughtLevel: m[2].toLowerCase() };
+  return { baseModelId: s, thoughtLevel: '' };
+}
+
+function inferModelGroupKey(modelId = '') {
+  const lower = String(modelId || '').toLowerCase();
+  if (lower.includes('gemini') || lower.includes('orchestrator')) return 'gemini';
+  if (lower.includes('claude') || lower.includes('gpt') || lower.includes('openai')) return 'claude';
+  return 'other';
+}
+
+function humanizeModelSlug(slug = '') {
+  const hit = FALLBACK_MODELS_CATALOG.find((m) => m.id === slug);
+  if (hit) return hit.name;
+  return String(slug || '')
+    .replace(/^models\//i, '')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function parseAgyModelsOutput(rawText = '') {
+  const cleaned = String(rawText || '')
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/\r/g, '\n');
+  const lines = cleaned.split('\n').map((l) => l.trim()).filter(Boolean);
+
+  const availableModels = [];
+  const baseMap = new Map(); // baseId -> { id, value, name, displayName, groupKey, thoughtLevels: Set }
+  const seenFull = new Set();
+
+  for (const line of lines) {
+    if (/fetching available models|loading|usage:/i.test(line)) continue;
+    const m = line.match(/^([a-z0-9][a-z0-9._/-]*)(?:\t+|\s{2,})(.+)$/i);
+    if (!m) continue;
+    const rawId = m[1].trim();
+    const rawName = m[2].trim();
+    if (!rawId || seenFull.has(rawId)) continue;
+    seenFull.add(rawId);
+
+    const { baseModelId, thoughtLevel } = parseCompositeModelId(rawId);
+    const cleanBaseName = rawName
+      .replace(/\s*\((?:None|Minimal|Low|Medium|High|XHigh|Extra|Max)\)\s*$/i, '')
+      .trim() || humanizeModelSlug(baseModelId);
+
+    availableModels.push({
+      modelId: rawId,
+      name: rawName,
+      baseModelId,
+      effort: thoughtLevel,
+    });
+
+    if (!baseMap.has(baseModelId)) {
+      baseMap.set(baseModelId, {
+        id: baseModelId,
+        value: baseModelId,
+        name: cleanBaseName,
+        displayName: cleanBaseName,
+        groupKey: inferModelGroupKey(baseModelId),
+        _levels: new Set(),
+      });
+    }
+    if (thoughtLevel) {
+      baseMap.get(baseModelId)._levels.add(thoughtLevel);
+    }
+  }
+
+  const models = [];
+  const modelThoughtLevels = {};
+  for (const entry of baseMap.values()) {
+    const levels = [...entry._levels].sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b));
+    modelThoughtLevels[entry.id] = levels;
+    models.push({
+      id: entry.id,
+      value: entry.value,
+      name: entry.name,
+      displayName: entry.displayName,
+      groupKey: entry.groupKey,
+      thoughtLevels: levels,
+      efforts: levels,
+    });
+  }
+
+  return { models, modelThoughtLevels, availableModels };
+}
+
+function parseResetTimestampStatic(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return { resetAt: '', resetAtIso: '', resetRaw: '' };
+
+  let d = null;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    const cand = new Date(s);
+    if (!Number.isNaN(cand.getTime())) d = cand;
+  } else {
+    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?(?:\s+([A-Za-z0-9+:-]+))?$/);
+    if (m) {
+      const [, y, mo, dy, hh, mm, ss = '00', tz = ''] = m;
+      const tzUpper = tz.toUpperCase();
+      if (tzUpper === 'UTC' || tzUpper === 'GMT' || tzUpper === 'Z') {
+        d = new Date(`${y}-${mo}-${dy}T${hh}:${mm}:${ss}Z`);
+      } else if (/^[+-]\d{2}:?\d{2}$/.test(tz)) {
+        const normTz = tz.includes(':') ? tz : `${tz.slice(0, 3)}:${tz.slice(3)}`;
+        d = new Date(`${y}-${mo}-${dy}T${hh}:${mm}:${ss}${normTz}`);
+      } else {
+        d = new Date(Number(y), Number(mo) - 1, Number(dy), Number(hh), Number(mm), Number(ss));
+      }
+    }
+  }
+
+  if (d && !Number.isNaN(d.getTime())) {
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const resetAt = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    return { resetAt, resetAtIso: d.toISOString(), resetRaw: s };
+  }
+  return { resetAt: s, resetAtIso: '', resetRaw: s };
+}
+
+function normalizeQuotaRowStatic(groupRaw, metricRaw, valueRaw, resetRaw, extra = {}) {
+  const group = String(groupRaw || '').trim();
+  const metric = String(metricRaw || '').trim();
+  const val = String(valueRaw || '').trim();
+  const isPct = /^\d+%$/.test(val);
+  const disabled = !isPct && /^(disabled|unavailable|n\/a|none|off)$/i.test(val);
+  const percentNum = typeof extra.percentNum === 'number' && Number.isFinite(extra.percentNum)
+    ? extra.percentNum
+    : (isPct ? Number.parseInt(val, 10) : null);
+  const { resetAt, resetAtIso } = parseResetTimestampStatic(resetRaw);
+
+  const gLower = group.toLowerCase();
+  const mLower = metric.toLowerCase();
+  const groupKey = gLower.includes('gemini') ? 'gemini' : (gLower.includes('claude') || gLower.includes('gpt')) ? 'claude' : 'other';
+  const winHint = String(extra.window || '').toLowerCase();
+  const windowKey = (winHint === '5h' || mLower.includes('five') || mLower.includes('5h') || mLower.includes('5 hour'))
+    ? '5h'
+    : (winHint === 'weekly' || mLower.includes('week') || mLower.includes('7d'))
+      ? 'week'
+      : 'other';
+
+  return {
+    group,
+    groupKey,
+    metric,
+    windowKey,
+    percent: isPct ? val : (disabled ? '停用' : (percentNum != null ? `${percentNum}%` : val)),
+    percentNum,
+    disabled,
+    statusRaw: val,
+    resetAt,
+    resetAtIso,
+    ...(typeof extra.remainingFraction === 'number' ? { remainingFraction: extra.remainingFraction } : {}),
+    ...(extra.description ? { description: String(extra.description) } : {}),
+  };
+}
+
+export function parseAgyUsageOutput(rawText = '') {
+  const cleaned = String(rawText || '')
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/\r/g, '\n')
+    .trim();
+  const rows = [];
+  const groups = [];
+  let description = '';
+
+  // 1. Try structured JSON output from `agy usage --json`
+  const jsonStart = cleaned.indexOf('{');
+  const jsonEnd = cleaned.lastIndexOf('}');
+  if (jsonStart >= 0 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1));
+      const cmdData = parsed?.command?.data || parsed?.data || null;
+      if (cmdData && Array.isArray(cmdData.groups)) {
+        description = String(cmdData.description || '');
+        for (const g of cmdData.groups) {
+          const gName = String(g?.name || '').trim();
+          const gDesc = String(g?.description || '').trim();
+          const gLower = gName.toLowerCase();
+          const groupKey = gLower.includes('gemini') ? 'gemini' : (gLower.includes('claude') || gLower.includes('gpt')) ? 'claude' : 'other';
+          const gBuckets = [];
+          for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
+            const hasFrac = typeof b?.remaining_fraction === 'number' && Number.isFinite(b.remaining_fraction);
+            const pctNum = hasFrac ? Math.round(Math.max(0, Math.min(1, b.remaining_fraction)) * 100) : null;
+            const rawVal = pctNum != null ? `${pctNum}%` : String(b?.status || 'unavailable');
+            const row = normalizeQuotaRowStatic(
+              gName,
+              b?.name || b?.id || b?.window || '',
+              rawVal,
+              b?.reset_time || b?.resetTime || '',
+              {
+                window: b?.window || '',
+                percentNum: pctNum,
+                remainingFraction: hasFrac ? b.remaining_fraction : undefined,
+                description: b?.description || '',
+              },
+            );
+            rows.push(row);
+            gBuckets.push({
+              id: String(b?.id || ''),
+              window: String(b?.window || row.windowKey),
+              ...row,
+            });
+          }
+          groups.push({
+            name: gName,
+            groupKey,
+            description: gDesc,
+            buckets: gBuckets,
+          });
+        }
+        if (rows.length > 0) {
+          return {
+            rows,
+            groups,
+            description,
+            raw: String(parsed?.response || '').trim(),
+          };
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Fallback: plain text / TSV table parsing
+  const lines = cleaned.split('\n').map((l) => l.trim()).filter(Boolean);
+  const valRe = /^(?:\d+%|disabled|unavailable|n\/a|none|off)$/i;
+  for (const line of lines) {
+    const parts = line.includes('\t') ? line.split('\t').map((s) => s.trim()) : null;
+    if (parts && parts.length >= 3 && valRe.test(parts[2])) {
+      rows.push(normalizeQuotaRowStatic(parts[0], parts[1], parts[2], parts[3] || ''));
+      continue;
+    }
+    const m = line.match(/^(.+?)\s{2,}(.+?)\s{2,}(\d+%|disabled|unavailable|n\/a|none|off)(?:\s+(.*))?$/i)
+      || line.match(/^(.+?)\s{2,}(.+?)\s+(\d+%|disabled|unavailable|n\/a|none|off)\s*(.*)$/i);
+    if (m) {
+      rows.push(normalizeQuotaRowStatic(m[1], m[2], m[3], m[4] || ''));
+    }
+  }
+  return {
+    rows,
+    groups,
+    description,
+    raw: lines.filter((l) => !l.includes('Fetching usage')).join('\n'),
+  };
+}
+
+function getConfigSafe() {
+  try {
+    return getConfig() || {};
+  } catch {
+    return {};
+  }
+}
+
+function getSessionBaseModelId(sess) {
   if (!sess) return '';
   const opts = Array.isArray(sess.configOptions) ? sess.configOptions : [];
-  const modelVal = opts.find((o) => o.id === 'model')?.currentValue || sess.modelId || '';
-  const thoughtVal = opts.find((o) => o.id === 'thought_level')?.currentValue || '';
-  if (!modelVal) return '';
-  if (thoughtVal && !/orchestrator/i.test(modelVal) && !/-(low|medium|high|xhigh)$/i.test(modelVal)) {
-    return `${modelVal}-${thoughtVal}`;
+  const raw = opts.find((o) => o.id === 'model')?.currentValue || sess.modelId || '';
+  return parseCompositeModelId(raw).baseModelId;
+}
+
+function getSessionThoughtLevel(sess) {
+  if (!sess) return '';
+  const opts = Array.isArray(sess.configOptions) ? sess.configOptions : [];
+  const fromOpt = opts.find((o) => o.id === 'thought_level')?.currentValue || '';
+  if (fromOpt) return String(fromOpt).toLowerCase();
+  if (sess.thoughtLevel) return String(sess.thoughtLevel).toLowerCase();
+  return parseCompositeModelId(sess.modelId || '').thoughtLevel;
+}
+
+function computeSessionModelId(sess) {
+  if (!sess) return '';
+  const baseVal = getSessionBaseModelId(sess);
+  const thoughtVal = getSessionThoughtLevel(sess);
+  if (!baseVal) return '';
+  if (thoughtVal && !/orchestrator/i.test(baseVal) && !EFFORT_SUFFIX_RE.test(baseVal)) {
+    return `${baseVal}-${thoughtVal}`;
   }
-  return modelVal;
+  return baseVal;
+}
+
+function peekSessionTranscriptFinishedMs(sessionId) {
+  const candidates = [
+    path.join(HOME, '.gemini', 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl'),
+    path.join(HOME, '.gemini', 'antigravity', 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl'),
+  ];
+  const tp = candidates.find((p) => fs.existsSync(p));
+  if (!tp) return 0;
+  try {
+    const st = fs.statSync(tp);
+    if (st.size <= 0) return 0;
+    const len = Math.min(st.size, 32768);
+    let fd = null;
+    let buf = Buffer.alloc(len);
+    let readBytes = 0;
+    try {
+      fd = fs.openSync(tp, 'r');
+      readBytes = fs.readSync(fd, buf, 0, len, st.size - len);
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+    const lines = buf.subarray(0, readBytes).toString('utf8').split('\n').filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const obj = JSON.parse(lines[i]);
+        if (obj.type === 'PLANNER_RESPONSE') {
+          const ts = Date.parse(obj.completed_at || obj.created_at || '');
+          if (Number.isFinite(ts) && ts > Date.UTC(2005, 0, 1)) return ts;
+          return st.mtimeMs;
+        }
+      } catch {}
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
 }
 
 function hasSessionPendingQuestion(sess) {
@@ -169,6 +519,10 @@ export class AcpManager extends EventEmitter {
     // Cached usage quota
     this.usageCache = { data: null, fetchedAt: 0 };
     this.usageInflight = null;
+    // Cached dynamic CLI models (`agy models`)
+    this.cliCatalog = null;
+    this.cliCatalogFetchedAt = 0;
+    this.cliCatalogInflight = null;
     // Cached latest model/thought configOptions & availableModels seen from ACP
     this.knownConfigOptions = null;
     this.knownAvailableModels = null;
@@ -186,83 +540,211 @@ export class AcpManager extends EventEmitter {
     }
   }
 
-  getKnownConfigOptions() {
-    if (Array.isArray(this.knownConfigOptions) && this.knownConfigOptions.length > 0) {
-      return this.knownConfigOptions;
+  async refreshModelCatalog(force = false, { emitEvent = true } = {}) {
+    if (!force && this.cliCatalog && Date.now() - this.cliCatalogFetchedAt < 5 * 60 * 1000) {
+      return this.getModelCatalog();
     }
-    const cfg = getConfig();
+    if (this.cliCatalogInflight) {
+      return this.cliCatalogInflight;
+    }
+    const agyBin = resolveAgyBin();
+    this.cliCatalogInflight = new Promise((resolve) => {
+      execFile(agyBin, ['models'], { env: buildChildEnv(), timeout: 15000 }, (err, stdout, stderr) => {
+        const raw = `${stdout || ''}\n${stderr || ''}`;
+        const parsed = parseAgyModelsOutput(raw);
+        if (parsed.models.length > 0) {
+          this.cliCatalog = parsed;
+          this.cliCatalogFetchedAt = Date.now();
+          if (emitEvent) {
+            const cat = this.getModelCatalog();
+            this.emit('event', {
+              type: 'models_updated',
+              refreshedAt: new Date(this.cliCatalogFetchedAt).toISOString(),
+              ...cat,
+              modelCatalog: cat,
+            });
+          }
+        }
+        this.cliCatalogInflight = null;
+        resolve(this.getModelCatalog());
+      });
+    });
+    return this.cliCatalogInflight;
+  }
+
+  async warmupCatalogAndUsage() {
+    await Promise.allSettled([
+      this.refreshModelCatalog(false, { emitEvent: false }),
+      this.getQuotaUsage(false),
+    ]);
+    if (this.cliCatalog?.models?.length) {
+      const cat = this.getModelCatalog();
+      this.emit('event', {
+        type: 'models_updated',
+        refreshedAt: cat.refreshedAt || new Date().toISOString(),
+        ...cat,
+        modelCatalog: cat,
+      });
+    }
+  }
+
+  _pickQuotaForGroup(groupKey = 'gemini') {
+    const rows = this.usageCache.data?.rows;
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    const matched = rows.filter((r) => r.groupKey === groupKey);
+    if (matched.length === 0) return null;
+    const fiveHour = matched.find((r) => r.windowKey === '5h') || null;
+    const weekly = matched.find((r) => r.windowKey === 'week') || null;
+    const primary = (fiveHour && !fiveHour.disabled) ? fiveHour : (weekly || fiveHour || matched[0]);
+    if (!primary) return null;
+    return {
+      groupKey,
+      percent: primary.percent,
+      percentNum: primary.percentNum,
+      disabled: Boolean(primary.disabled),
+      resetAt: primary.resetAt || weekly?.resetAt || '',
+      resetAtIso: primary.resetAtIso || weekly?.resetAtIso || '',
+      fiveHour: fiveHour ? { percent: fiveHour.percent, percentNum: fiveHour.percentNum, resetAt: fiveHour.resetAt, resetAtIso: fiveHour.resetAtIso, disabled: Boolean(fiveHour.disabled) } : null,
+      weekly: weekly ? { percent: weekly.percent, percentNum: weekly.percentNum, resetAt: weekly.resetAt, resetAtIso: weekly.resetAtIso, disabled: Boolean(weekly.disabled) } : null,
+    };
+  }
+
+  getKnownConfigOptions() {
+    const cfg = getConfigSafe();
+    const defaultModel = normalizeModelSlugAlias(cfg.defaultModel || 'gemini-4-neon');
+    const defaultThought = String(cfg.defaultThoughtLevel || 'high').toLowerCase();
+
+    // Merge model options from: live CLI `agy models` + live ACP configOptions + static fallback
+    const mergedModels = new Map();
+    const addModel = (id, name) => {
+      const normId = normalizeModelSlugAlias(id);
+      if (!normId) return;
+      if (!mergedModels.has(normId)) {
+        mergedModels.set(normId, { value: normId, name: name || humanizeModelSlug(normId) });
+      } else if (name && mergedModels.get(normId).name === normId) {
+        mergedModels.get(normId).name = name;
+      }
+    };
+
+    if (this.cliCatalog?.models?.length) {
+      for (const m of this.cliCatalog.models) addModel(m.id, m.name);
+    }
+    const acpModelOpt = Array.isArray(this.knownConfigOptions)
+      ? this.knownConfigOptions.find((o) => o.id === 'model')
+      : null;
+    if (Array.isArray(acpModelOpt?.options)) {
+      for (const o of acpModelOpt.options) addModel(o.value, o.name);
+    }
+    if (mergedModels.size === 0) {
+      for (const m of FALLBACK_MODELS_CATALOG) addModel(m.id, m.name);
+    }
+
+    // Collect full thought_level options (always include none/low/medium/high/xhigh/max union)
+    const thoughtMap = new Map();
+    const acpThoughtOpt = Array.isArray(this.knownConfigOptions)
+      ? this.knownConfigOptions.find((o) => o.id === 'thought_level')
+      : null;
+    for (const val of ['none', 'low', 'medium', 'high', 'xhigh', 'max']) {
+      thoughtMap.set(val, { value: val, name: EFFORT_LABEL_MAP[val] || val });
+    }
+    if (Array.isArray(acpThoughtOpt?.options)) {
+      for (const o of acpThoughtOpt.options) {
+        if (o?.value) thoughtMap.set(String(o.value).toLowerCase(), { value: String(o.value).toLowerCase(), name: o.name || EFFORT_LABEL_MAP[o.value] || o.value });
+      }
+    }
+    const thoughtOptions = [...thoughtMap.values()].sort(
+      (a, b) => EFFORT_ORDER.indexOf(a.value) - EFFORT_ORDER.indexOf(b.value),
+    );
+
+    const others = Array.isArray(this.knownConfigOptions)
+      ? this.knownConfigOptions.filter((o) => o.id !== 'model' && o.id !== 'thought_level')
+      : [];
+
     return [
       {
         id: 'model',
-        name: 'Model',
-        currentValue: cfg.defaultModel || 'gemini-4-neon',
-        options: [
-          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
-          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-          { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
-          { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
-          { value: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
-          { value: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
-          { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
-          { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
-        ],
+        name: acpModelOpt?.name || 'Model',
+        currentValue: acpModelOpt?.currentValue || defaultModel,
+        options: [...mergedModels.values()],
       },
       {
         id: 'thought_level',
-        name: 'Thinking Level',
-        currentValue: cfg.defaultThoughtLevel || 'high',
-        options: [
-          { value: 'low', name: 'Low' },
-          { value: 'medium', name: 'Medium' },
-          { value: 'high', name: 'High' },
-          { value: 'xhigh', name: 'Extra' },
-        ],
+        name: acpThoughtOpt?.name || 'Thinking Level',
+        currentValue: acpThoughtOpt?.currentValue || defaultThought,
+        options: thoughtOptions,
       },
+      ...others,
     ];
   }
 
   getModelCatalog() {
     const configOptions = this.getKnownConfigOptions();
-    const defaultLevels = {
-      'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
-      'gemini-4-carbon': ['low', 'medium', 'high'],
-      'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
-      'gemini-pro-orchestrator-neon': [],
-      'gemini-pro-orchestrator': [],
-      'gemini-pro-orchestrator-argon': [],
-      'claude-opus-5-5': ['low', 'medium', 'high'],
-      'claude-sonnet-5-5': ['low', 'medium', 'high'],
-    };
-    const modelThoughtLevels = { ...defaultLevels };
+    const modelThoughtLevels = {};
+    for (const fm of FALLBACK_MODELS_CATALOG) {
+      modelThoughtLevels[fm.id] = [...fm.thoughtLevels];
+    }
 
-    if (Array.isArray(this.knownAvailableModels) && this.knownAvailableModels.length > 0) {
-      const derived = {};
-      const modelOpt = configOptions.find((o) => o.id === 'model');
-      for (const opt of modelOpt?.options || []) {
-        derived[opt.value] = [];
-      }
-      const order = ['low', 'medium', 'high', 'xhigh'];
-      for (const m of this.knownAvailableModels) {
-        const id = String(m.modelId || '');
-        const hit = id.match(/^(.+)-(low|medium|high|xhigh)$/);
-        if (hit) {
-          const [, base, lvl] = hit;
-          if (!derived[base]) derived[base] = [];
-          if (!derived[base].includes(lvl)) derived[base].push(lvl);
-        } else if (!(id in derived)) {
-          derived[id] = [];
-        }
-      }
-      for (const [k, arr] of Object.entries(derived)) {
-        arr.sort((a, b) => order.indexOf(a) - order.indexOf(b));
-        modelThoughtLevels[k] = arr;
+    if (this.cliCatalog?.modelThoughtLevels) {
+      for (const [k, arr] of Object.entries(this.cliCatalog.modelThoughtLevels)) {
+        modelThoughtLevels[k] = [...arr];
       }
     }
 
+    if (Array.isArray(this.knownAvailableModels) && this.knownAvailableModels.length > 0) {
+      const derived = {};
+      for (const m of this.knownAvailableModels) {
+        const { baseModelId, thoughtLevel } = parseCompositeModelId(m.modelId || '');
+        if (!baseModelId) continue;
+        if (!derived[baseModelId]) derived[baseModelId] = [];
+        if (thoughtLevel && !derived[baseModelId].includes(thoughtLevel)) {
+          derived[baseModelId].push(thoughtLevel);
+        }
+      }
+      for (const [k, arr] of Object.entries(derived)) {
+        arr.sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b));
+        if (arr.length > 0 || !(k in modelThoughtLevels)) {
+          modelThoughtLevels[k] = arr;
+        }
+      }
+    }
+
+    const modelOpt = configOptions.find((o) => o.id === 'model');
+    const models = (modelOpt?.options || []).map((opt) => {
+      const id = opt.value;
+      const groupKey = inferModelGroupKey(id);
+      const levels = Array.isArray(modelThoughtLevels[id])
+        ? modelThoughtLevels[id]
+        : (/orchestrator/i.test(id) ? [] : ['low', 'medium', 'high']);
+      const quota = this._pickQuotaForGroup(groupKey);
+      return {
+        id,
+        value: id,
+        name: opt.name || humanizeModelSlug(id),
+        displayName: opt.name || humanizeModelSlug(id),
+        groupKey,
+        thoughtLevels: levels,
+        efforts: levels,
+        quota,
+      };
+    });
+
+    const availableModels = (this.cliCatalog?.availableModels?.length)
+      ? this.cliCatalog.availableModels
+      : (this.knownAvailableModels || []);
+    const source = this.cliCatalog?.models?.length
+      ? 'cli'
+      : (Array.isArray(this.knownConfigOptions) && this.knownConfigOptions.length ? 'acp' : 'fallback');
+    const refreshedAt = this.cliCatalogFetchedAt ? new Date(this.cliCatalogFetchedAt).toISOString() : '';
+
     return {
+      source,
+      refreshedAt,
       configOptions,
+      knownConfigOptions: configOptions,
       modelThoughtLevels,
-      availableModels: this.knownAvailableModels || [],
+      models,
+      availableModels,
+      usage: this.usageCache.data || null,
     };
   }
 
@@ -295,7 +777,7 @@ export class AcpManager extends EventEmitter {
           text: `ACP 进程已退出 (${reason})，发送新消息时将自动拉起恢复。`,
           ts: Date.now(),
         });
-        this.emit('event', { type: 'session_state', sessionId: sess.id, status: 'idle' });
+        this.emit('event', { type: 'session_state', sessionId: sess.id, status: 'idle', pendingPermissionCount: 0 });
       }
     }
     this.pendingPermissions.clear();
@@ -479,17 +961,19 @@ export class AcpManager extends EventEmitter {
     let sess = this.sessions.get(sessionId);
     if (!sess) {
       const initialTitle = meta.title || '新对话';
+      const cfg = getConfigSafe();
       sess = {
         id: sessionId,
-        cwd: meta.cwd || getConfig().defaultCwd,
+        cwd: meta.cwd || cfg.defaultCwd || HOME,
         title: initialTitle,
         titleIsProvisional: typeof meta.titleIsProvisional === 'boolean'
           ? meta.titleIsProvisional
           : isGenericPlaceholderTitle(initialTitle),
         status: 'idle',
         modeId: meta.modeId || 'auto',
-        autoApprove: meta.autoApprove ?? (getConfig().autoApprovePermissions !== false),
-        modelId: meta.modelId || '',
+        autoApprove: meta.autoApprove ?? (cfg.autoApprovePermissions !== false),
+        modelId: parseCompositeModelId(meta.modelId || '').baseModelId,
+        thoughtLevel: meta.thoughtLevel || parseCompositeModelId(meta.modelId || '').thoughtLevel || '',
         configOptions: meta.configOptions || [],
         models: meta.models || null,
         modes: meta.modes || null,
@@ -498,6 +982,7 @@ export class AcpManager extends EventEmitter {
         usage: { used: 0, size: 1048576 },
         items: [],
         updatedAt: new Date().toISOString(),
+        lastFinishedAt: meta.lastFinishedAt || '',
         _replaying: false,
         _turnSeq: 0,
       };
@@ -632,11 +1117,18 @@ export class AcpManager extends EventEmitter {
         this._rememberConfigOptions(u.configOptions);
         const modeOpt = u.configOptions.find((o) => o.id === 'mode');
         if (modeOpt?.currentValue) sess.modeId = modeOpt.currentValue;
+        const modelOpt = u.configOptions.find((o) => o.id === 'model');
+        if (modelOpt?.currentValue) sess.modelId = parseCompositeModelId(modelOpt.currentValue).baseModelId;
+        const thoughtOpt = u.configOptions.find((o) => o.id === 'thought_level');
+        if (thoughtOpt?.currentValue !== undefined) sess.thoughtLevel = String(thoughtOpt.currentValue || '').toLowerCase();
         this.emit('event', {
           type: 'session_meta',
           sessionId,
           configOptions: sess.configOptions,
           modeId: sess.modeId,
+          modelId: getSessionBaseModelId(sess),
+          thoughtLevel: getSessionThoughtLevel(sess),
+          effectiveModelId: computeSessionModelId(sess),
         });
       }
       return;
@@ -921,8 +1413,9 @@ export class AcpManager extends EventEmitter {
     if (sess) {
       sess.status = 'awaiting_permission';
     }
-
-    this.emit('event', { type: 'permission_request', permission: record });
+    const pendingPermissionCount = [...this.pendingPermissions.values()].filter((p) => p.sessionId === sessionId).length;
+    this.emit('event', { type: 'permission_request', permission: record, pendingPermissionCount });
+    this.emit('event', { type: 'session_state', sessionId, status: 'awaiting_permission', attentionState: 'awaiting_permission', pendingPermissionCount });
 
     if (cfg.bark?.enabled && cfg.bark?.notifyOnPermission !== false) {
       const toolTitle = record.toolCall?.title || record.toolCall?.name || '工具调用';
@@ -987,9 +1480,9 @@ export class AcpManager extends EventEmitter {
     }
 
     const sess = this.sessions.get(record.sessionId);
+    const remainingCount = [...this.pendingPermissions.values()].filter((p) => p.sessionId === record.sessionId).length;
     if (sess) {
-      const stillWaiting = [...this.pendingPermissions.values()].some((p) => p.sessionId === record.sessionId);
-      sess.status = stillWaiting ? 'awaiting_permission' : 'running';
+      sess.status = remainingCount > 0 ? 'awaiting_permission' : 'running';
     }
 
     this.emit('event', {
@@ -997,7 +1490,17 @@ export class AcpManager extends EventEmitter {
       reqKey,
       sessionId: record.sessionId,
       optionId,
+      pendingPermissionCount: remainingCount,
     });
+    if (sess) {
+      this.emit('event', {
+        type: 'session_state',
+        sessionId: record.sessionId,
+        status: sess.status,
+        attentionState: computeSessionAttentionState(sess),
+        pendingPermissionCount: remainingCount,
+      });
+    }
     return { ok: true };
   }
 
@@ -1039,16 +1542,29 @@ export class AcpManager extends EventEmitter {
           : (!isGenericPlaceholderTitle(remoteTitle) ? remoteTitle : (mem?.title || '(未命名会话)'));
         const pendingQ = mem ? hasSessionPendingQuestion(mem) : false;
         const attentionState = mem ? computeSessionAttentionState(mem) : 'idle';
+        const pendingPermissionCount = [...this.pendingPermissions.values()].filter((p) => p.sessionId === s.sessionId).length;
+        const lastActivityMs = Date.parse(latestIso || '') || 0;
+        let lastFinishedAt = mem?.lastFinishedAt || '';
+        if (!lastFinishedAt && (mem?.status || 'idle') === 'idle') {
+          const finMs = peekSessionTranscriptFinishedMs(s.sessionId);
+          if (finMs > 0) lastFinishedAt = new Date(finMs).toISOString();
+        }
         return {
           sessionId: s.sessionId,
           cwd: safeDecodeUri(s.cwd || ''),
           title: resolvedTitle,
           titleIsProvisional: Boolean(mem?.titleIsProvisional && isGenericPlaceholderTitle(remoteTitle)),
           modelId: mem ? computeSessionModelId(mem) : '',
+          baseModelId: mem ? getSessionBaseModelId(mem) : '',
+          thoughtLevel: mem ? getSessionThoughtLevel(mem) : '',
           updatedAt: latestIso,
           lastActivityAt: latestIso,
+          lastActivityMs,
+          lastFinishedAt,
+          completedAt: lastFinishedAt,
           status: mem?.status || 'idle',
           hasPendingQuestion: pendingQ,
+          pendingPermissionCount,
           attentionState,
           loaded: Boolean(mem),
         };
@@ -1059,16 +1575,23 @@ export class AcpManager extends EventEmitter {
     for (const mem of this.sessions.values()) {
       if (btwIds.has(mem.id) || this.ephemeralBtwMap.has(mem.id)) continue;
       if (!seen.has(mem.id)) {
+        const pendingPermissionCount = [...this.pendingPermissions.values()].filter((p) => p.sessionId === mem.id).length;
         list.unshift({
           sessionId: mem.id,
           cwd: mem.cwd,
           title: mem.title,
           titleIsProvisional: Boolean(mem.titleIsProvisional),
           modelId: computeSessionModelId(mem),
+          baseModelId: getSessionBaseModelId(mem),
+          thoughtLevel: getSessionThoughtLevel(mem),
           updatedAt: mem.updatedAt,
           lastActivityAt: mem.updatedAt,
+          lastActivityMs: Date.parse(mem.updatedAt || '') || 0,
+          lastFinishedAt: mem.lastFinishedAt || '',
+          completedAt: mem.lastFinishedAt || '',
           status: mem.status,
           hasPendingQuestion: hasSessionPendingQuestion(mem),
+          pendingPermissionCount,
           attentionState: computeSessionAttentionState(mem),
           loaded: true,
         });
@@ -1107,19 +1630,23 @@ export class AcpManager extends EventEmitter {
     if (desiredMode && desiredMode !== sess.modeId) {
       await this.setSessionMode(sessionId, desiredMode).catch(() => {});
     }
-    const desiredModel = modelId || cfg.defaultModel || '';
+    const desiredModel = normalizeModelSlugAlias(modelId || cfg.defaultModel || '');
     if (desiredModel) {
+      const { baseModelId, thoughtLevel: parsedThought } = parseCompositeModelId(desiredModel);
       const modelOpt = (sess.configOptions || []).find((o) => o.id === 'model');
-      if (!modelOpt || modelOpt.currentValue !== desiredModel) {
-        await this.setConfigOption(sessionId, 'model', desiredModel).catch(() => {});
+      if (!modelOpt || modelOpt.currentValue !== baseModelId) {
+        await this.setConfigOption(sessionId, 'model', baseModelId).catch(() => {});
+      }
+      if (!thoughtLevel && parsedThought) {
+        thoughtLevel = parsedThought;
       }
     }
-    const desiredThought = thoughtLevel || cfg.defaultThoughtLevel || '';
-    const activeModelId = (sess.configOptions || []).find((o) => o.id === 'model')?.currentValue || desiredModel;
+    const desiredThought = String(thoughtLevel || cfg.defaultThoughtLevel || '').toLowerCase();
+    const activeModelId = getSessionBaseModelId(sess) || desiredModel;
     const isOrchestrator = /orchestrator/i.test(activeModelId || '');
     if (desiredThought && !isOrchestrator) {
       const thOpt = (sess.configOptions || []).find((o) => o.id === 'thought_level');
-      if (thOpt?.options?.some((o) => o.value === desiredThought) && thOpt.currentValue !== desiredThought) {
+      if ((!thOpt || !Array.isArray(thOpt.options) || thOpt.options.some((o) => o.value === desiredThought)) && thOpt?.currentValue !== desiredThought) {
         await this.setConfigOption(sessionId, 'thought_level', desiredThought).catch(() => {});
       }
     }
@@ -1167,7 +1694,14 @@ export class AcpManager extends EventEmitter {
           cwd: targetCwd,
           mcpServers: [],
         }, 30000);
-        if (res?.models) sess.models = res.models;
+        if (res?.models) {
+          sess.models = res.models;
+          if (res.models.currentModelId) {
+            const parsed = parseCompositeModelId(res.models.currentModelId);
+            if (parsed.baseModelId) sess.modelId = parsed.baseModelId;
+            if (parsed.thoughtLevel) sess.thoughtLevel = parsed.thoughtLevel;
+          }
+        }
         if (res?.modes) {
           sess.modes = res.modes;
           if (res.modes.currentModeId) sess.modeId = res.modes.currentModeId;
@@ -1175,6 +1709,10 @@ export class AcpManager extends EventEmitter {
         if (res?.configOptions) {
           sess.configOptions = res.configOptions;
           this._rememberConfigOptions(res.configOptions, res?.models || null);
+          const bm = getSessionBaseModelId(sess);
+          const th = getSessionThoughtLevel(sess);
+          if (bm) sess.modelId = bm;
+          if (th) sess.thoughtLevel = th;
         }
       } catch (err) {
         loadFailed = true;
@@ -1268,6 +1806,11 @@ export class AcpManager extends EventEmitter {
       if (latestMs && latestMs > (Date.parse(sess.updatedAt || '') || 0)) {
         sess.updatedAt = new Date(latestMs).toISOString();
       }
+      if (!sess.lastFinishedAt && asstTimes.length > 0) {
+        sess.lastFinishedAt = new Date(asstTimes[asstTimes.length - 1]).toISOString();
+      } else if (!sess.lastFinishedAt && latestMs > 0) {
+        sess.lastFinishedAt = new Date(latestMs).toISOString();
+      }
     } catch {}
   }
 
@@ -1295,19 +1838,52 @@ export class AcpManager extends EventEmitter {
 
   async setConfigOption(sessionId, configId, value) {
     await this.ensureStarted();
-    const res = await this._rpc('session/set_config_option', { sessionId, configId, value }, 10000);
+    let targetVal = String(value ?? '').trim();
+    let extraThought = '';
+    if (configId === 'model') {
+      const { baseModelId, thoughtLevel } = parseCompositeModelId(targetVal);
+      if (baseModelId) targetVal = baseModelId;
+      if (thoughtLevel) extraThought = thoughtLevel;
+    } else if (configId === 'thought_level') {
+      targetVal = targetVal.toLowerCase();
+    }
+
+    let res = await this._rpc('session/set_config_option', { sessionId, configId, value: targetVal }, 10000);
+    if (configId === 'model' && extraThought && !/orchestrator/i.test(targetVal)) {
+      const thRes = await this._rpc('session/set_config_option', { sessionId, configId: 'thought_level', value: extraThought }, 10000).catch(() => null);
+      if (thRes?.configOptions) res = thRes;
+    }
+
     const sess = this.sessions.get(sessionId);
-    if (sess && Array.isArray(res?.configOptions)) {
-      sess.configOptions = res.configOptions;
-      this._rememberConfigOptions(res.configOptions);
+    if (sess) {
+      if (Array.isArray(res?.configOptions)) {
+        sess.configOptions = res.configOptions;
+        this._rememberConfigOptions(res.configOptions);
+      }
+      if (configId === 'model') {
+        sess.modelId = getSessionBaseModelId(sess) || targetVal;
+      }
+      if (configId === 'thought_level') {
+        sess.thoughtLevel = getSessionThoughtLevel(sess) || targetVal;
+      } else {
+        sess.thoughtLevel = getSessionThoughtLevel(sess);
+      }
       this.emit('event', {
         type: 'session_meta',
         sessionId,
         configOptions: sess.configOptions,
-        modelId: computeSessionModelId(sess),
+        modelId: getSessionBaseModelId(sess),
+        thoughtLevel: getSessionThoughtLevel(sess),
+        effectiveModelId: computeSessionModelId(sess),
       });
     }
-    return { ok: true, configOptions: res?.configOptions || sess?.configOptions || [] };
+    return {
+      ok: true,
+      configOptions: res?.configOptions || sess?.configOptions || [],
+      modelId: sess ? getSessionBaseModelId(sess) : (configId === 'model' ? targetVal : ''),
+      thoughtLevel: sess ? getSessionThoughtLevel(sess) : (configId === 'thought_level' ? targetVal : ''),
+      effectiveModelId: sess ? computeSessionModelId(sess) : '',
+    };
   }
 
   async sendPrompt(sessionId, { text = '', attachments = [] } = {}) {
@@ -1322,20 +1898,47 @@ export class AcpManager extends EventEmitter {
     const uiAttachments = [];
 
     for (const att of attachments || []) {
-      if (att.kind === 'image' && att.base64 && att.mimeType) {
-        promptBlocks.push({
-          type: 'image',
-          data: att.base64,
-          mimeType: att.mimeType,
-        });
-        uiAttachments.push({ kind: 'image', name: att.name || 'image', mimeType: att.mimeType, previewUrl: att.previewUrl || '' });
-      } else if (att.kind === 'file' && att.savedPath) {
+      if (!att || typeof att !== 'object') continue;
+      if (att.kind === 'image') {
+        let imgBase64 = typeof att.base64 === 'string' && att.base64.trim()
+          ? att.base64.trim().replace(/^data:[^;]+;base64,/, '')
+          : '';
+        let resolvedPath = '';
+        if (!imgBase64) {
+          resolvedPath = resolveAttachmentUploadPath(att);
+          if (resolvedPath) {
+            try {
+              const st = fs.statSync(resolvedPath);
+              if (st.isFile() && st.size > 0 && st.size <= 15 * 1024 * 1024) {
+                imgBase64 = fs.readFileSync(resolvedPath).toString('base64');
+              }
+            } catch {}
+          }
+        }
+        const mimeType = att.mimeType || (resolvedPath ? getMimeType(resolvedPath) : 'image/png');
+        if (imgBase64 && mimeType) {
+          promptBlocks.push({
+            type: 'image',
+            data: imgBase64,
+            mimeType,
+          });
+          uiAttachments.push({
+            kind: 'image',
+            name: att.name || 'image',
+            mimeType,
+            storedName: att.storedName || '',
+            previewUrl: att.previewUrl || '',
+          });
+        }
+      } else if (att.kind === 'file') {
+        const trustedPath = resolveAttachmentUploadPath(att) || (typeof att.savedPath === 'string' ? att.savedPath : '');
+        if (!trustedPath) continue;
         const snippet = att.textPreview ? `\n文件内容片段：\n\`\`\`\n${att.textPreview.slice(0, 6000)}\n\`\`\`` : '';
         promptBlocks.push({
           type: 'text',
-          text: `[附加文件: ${att.name}，本机路径: ${att.savedPath}]${snippet}`,
+          text: `[附加文件: ${att.name}，本机路径: ${trustedPath}]${snippet}`,
         });
-        uiAttachments.push({ kind: 'file', name: att.name, savedPath: att.savedPath });
+        uiAttachments.push({ kind: 'file', name: att.name, storedName: att.storedName || '', savedPath: trustedPath });
       }
     }
 
@@ -1392,7 +1995,9 @@ export class AcpManager extends EventEmitter {
         this._closeStreamingTail(sess);
         this._reconcileSessionQuestions(sess);
         sess.status = 'idle';
-        sess.updatedAt = new Date().toISOString();
+        const doneIso = new Date().toISOString();
+        sess.updatedAt = doneIso;
+        sess.lastFinishedAt = doneIso;
         const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
         const pendingQ = [...sess.items].reverse().find((it) => it.type === 'question' && it.status === 'pending');
         const hiddenEchoIds = sess.items.filter((it) => it.type === 'assistant' && it.isQuestionEcho).map((it) => it.id);
@@ -1405,9 +2010,21 @@ export class AcpManager extends EventEmitter {
           elapsedSec,
           hiddenEchoIds,
           hasPendingQuestion: Boolean(pendingQ),
+          pendingPermissionCount: 0,
           attentionState: nextAttention,
+          lastFinishedAt: doneIso,
+          completedAt: doneIso,
         });
-        this.emit('event', { type: 'session_state', sessionId, status: 'idle', attentionState: nextAttention, hasPendingQuestion: Boolean(pendingQ) });
+        this.emit('event', {
+          type: 'session_state',
+          sessionId,
+          status: 'idle',
+          attentionState: nextAttention,
+          hasPendingQuestion: Boolean(pendingQ),
+          pendingPermissionCount: 0,
+          lastFinishedAt: doneIso,
+          completedAt: doneIso,
+        });
 
         // Poll ACP session/list briefly after turn completes so auto-generated title propagates immediately
         if (sess.titleIsProvisional) {
@@ -1454,6 +2071,10 @@ export class AcpManager extends EventEmitter {
       .catch((err) => {
         if (sess._turnSeq !== myTurnSeq) return;
         this._closeStreamingTail(sess);
+        // Clean up any orphaned pending permissions for this failed/aborted turn
+        for (const [k, perm] of this.pendingPermissions.entries()) {
+          if (perm.sessionId === sessionId) this.pendingPermissions.delete(k);
+        }
         sess.status = 'idle';
         const errItem = this._pushItem(sess, {
           id: `err_${Date.now()}`,
@@ -1463,7 +2084,7 @@ export class AcpManager extends EventEmitter {
           ts: Date.now(),
         });
         this.emit('event', { type: 'system_message', sessionId, item: errItem });
-        this.emit('event', { type: 'session_state', sessionId, status: 'idle' });
+        this.emit('event', { type: 'session_state', sessionId, status: 'idle', pendingPermissionCount: 0 });
       });
 
     return { ok: true, sessionId, status: 'running', item: userItem, title: sess.title };
@@ -1763,6 +2384,10 @@ export class AcpManager extends EventEmitter {
   serializeSession(sess) {
     const pendingPermissions = [...this.pendingPermissions.values()].filter((p) => p.sessionId === sess.id);
     const pendingQ = hasSessionPendingQuestion(sess);
+    const baseModelId = getSessionBaseModelId(sess);
+    const thoughtLevel = getSessionThoughtLevel(sess);
+    const effectiveModelId = computeSessionModelId(sess) || baseModelId;
+    const lastActivityMs = Date.parse(sess.updatedAt || '') || 0;
     return {
       id: sess.id,
       cwd: sess.cwd,
@@ -1770,10 +2395,14 @@ export class AcpManager extends EventEmitter {
       titleIsProvisional: Boolean(sess.titleIsProvisional),
       status: sess.status,
       hasPendingQuestion: pendingQ,
+      pendingPermissionCount: pendingPermissions.length,
       attentionState: computeSessionAttentionState(sess),
       modeId: sess.modeId,
       autoApprove: sess.autoApprove !== false,
-      modelId: computeSessionModelId(sess) || sess.modelId,
+      modelId: baseModelId || sess.modelId,
+      baseModelId: baseModelId || sess.modelId,
+      thoughtLevel,
+      effectiveModelId,
       configOptions: sess.configOptions,
       models: sess.models,
       modes: sess.modes,
@@ -1783,6 +2412,10 @@ export class AcpManager extends EventEmitter {
       items: sess.items.map(({ _streaming, ...rest }) => rest),
       pendingPermissions,
       updatedAt: sess.updatedAt,
+      lastActivityAt: sess.updatedAt,
+      lastActivityMs,
+      lastFinishedAt: sess.lastFinishedAt || '',
+      completedAt: sess.lastFinishedAt || '',
     };
   }
 
@@ -1791,70 +2424,11 @@ export class AcpManager extends EventEmitter {
   }
 
   _parseResetTimestamp(raw = '') {
-    const s = String(raw || '').trim();
-    if (!s) return { resetAt: '', resetAtIso: '', resetRaw: '' };
-
-    let d = null;
-    // ISO 8601
-    if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
-      const cand = new Date(s);
-      if (!Number.isNaN(cand.getTime())) d = cand;
-    } else {
-      // e.g. "2026-12-13 09:30 CST" or "2026-12-13 09:30"
-      const m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?(?:\s+([A-Za-z0-9+:-]+))?$/);
-      if (m) {
-        const [, y, mo, dy, hh, mm, ss = '00', tz = ''] = m;
-        const tzUpper = tz.toUpperCase();
-        if (tzUpper === 'UTC' || tzUpper === 'GMT' || tzUpper === 'Z') {
-          d = new Date(`${y}-${mo}-${dy}T${hh}:${mm}:${ss}Z`);
-        } else if (/^[+-]\d{2}:?\d{2}$/.test(tz)) {
-          const normTz = tz.includes(':') ? tz : `${tz.slice(0, 3)}:${tz.slice(3)}`;
-          d = new Date(`${y}-${mo}-${dy}T${hh}:${mm}:${ss}${normTz}`);
-        } else {
-          // Treat local timezone label (including China CST from local agy CLI) as host local time
-          d = new Date(Number(y), Number(mo) - 1, Number(dy), Number(hh), Number(mm), Number(ss));
-        }
-      }
-    }
-
-    if (d && !Number.isNaN(d.getTime())) {
-      const pad2 = (n) => String(n).padStart(2, '0');
-      const resetAt = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-      return { resetAt, resetAtIso: d.toISOString(), resetRaw: s };
-    }
-    return { resetAt: s, resetAtIso: '', resetRaw: s };
+    return parseResetTimestampStatic(raw);
   }
 
   _normalizeQuotaRow(groupRaw, metricRaw, valueRaw, resetRaw) {
-    const group = String(groupRaw || '').trim();
-    const metric = String(metricRaw || '').trim();
-    const val = String(valueRaw || '').trim();
-    const isPct = /^\d+%$/.test(val);
-    const disabled = !isPct && /^(disabled|unavailable|n\/a|none|off)$/i.test(val);
-    const percentNum = isPct ? Number.parseInt(val, 10) : null;
-    const { resetAt, resetAtIso } = this._parseResetTimestamp(resetRaw);
-
-    const gLower = group.toLowerCase();
-    const mLower = metric.toLowerCase();
-    const groupKey = gLower.includes('gemini') ? 'gemini' : (gLower.includes('claude') || gLower.includes('gpt')) ? 'claude' : 'other';
-    const windowKey = (mLower.includes('five') || mLower.includes('5h') || mLower.includes('5 hour'))
-      ? '5h'
-      : (mLower.includes('week') || mLower.includes('7d'))
-        ? 'week'
-        : 'other';
-
-    return {
-      group,
-      groupKey,
-      metric,
-      windowKey,
-      percent: isPct ? val : (disabled ? '停用' : val),
-      percentNum,
-      disabled,
-      statusRaw: val,
-      resetAt,
-      resetAtIso,
-    };
+    return normalizeQuotaRowStatic(groupRaw, metricRaw, valueRaw, resetRaw);
   }
 
   async getQuotaUsage(force = false) {
@@ -1865,41 +2439,37 @@ export class AcpManager extends EventEmitter {
       return this.usageInflight;
     }
     const agyBin = resolveAgyBin();
-    this.usageInflight = new Promise((resolve) => {
-      execFile(agyBin, ['usage'], { env: buildChildEnv(), timeout: 15000 }, (err, stdout, stderr) => {
-        const raw = `${stdout || ''}\n${stderr || ''}`
-          .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
-          .replace(/\r/g, '\n');
-        const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
-        const rows = [];
-        const valRe = /^(?:\d+%|disabled|unavailable|n\/a|none|off)$/i;
-        for (const line of lines) {
-          const parts = line.includes('\t')
-            ? line.split('\t').map((s) => s.trim())
-            : null;
-          if (parts && parts.length >= 3 && valRe.test(parts[2])) {
-            rows.push(this._normalizeQuotaRow(parts[0], parts[1], parts[2], parts[3] || ''));
-            continue;
-          }
-          const m = line.match(/^(.+?)\s{2,}(.+?)\s{2,}(\d+%|disabled|unavailable|n\/a|none|off)(?:\s+(.*))?$/i)
-            || line.match(/^(.+?)\s{2,}(.+?)\s+(\d+%|disabled|unavailable|n\/a|none|off)\s*(.*)$/i);
-          if (m) {
-            rows.push(this._normalizeQuotaRow(m[1], m[2], m[3], m[4] || ''));
-          }
-        }
-        const result = {
-          ok: !err || rows.length > 0,
-          rows,
-          raw: lines.filter((l) => !l.includes('Fetching usage')).join('\n'),
-          fetchedAt: new Date().toISOString(),
-        };
-        if (rows.length > 0) {
-          this.usageCache = { data: result, fetchedAt: Date.now() };
-        }
-        this.usageInflight = null;
-        resolve(result);
+    const runUsageCmd = (args) => new Promise((resolve) => {
+      execFile(agyBin, args, { env: buildChildEnv(), timeout: 15000 }, (err, stdout, stderr) => {
+        resolve({ err, raw: `${stdout || ''}\n${stderr || ''}` });
       });
     });
+
+    this.usageInflight = (async () => {
+      try {
+        let { err, raw } = await runUsageCmd(['usage', '--json']);
+        let parsed = parseAgyUsageOutput(raw);
+        if (parsed.rows.length === 0) {
+          const fallback = await runUsageCmd(['usage']);
+          err = fallback.err;
+          parsed = parseAgyUsageOutput(fallback.raw);
+        }
+        const result = {
+          ok: !err || parsed.rows.length > 0,
+          rows: parsed.rows,
+          groups: parsed.groups,
+          description: parsed.description,
+          raw: parsed.raw,
+          fetchedAt: new Date().toISOString(),
+        };
+        if (parsed.rows.length > 0) {
+          this.usageCache = { data: result, fetchedAt: Date.now() };
+        }
+        return result;
+      } finally {
+        this.usageInflight = null;
+      }
+    })();
     return this.usageInflight;
   }
 }

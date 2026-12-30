@@ -96,6 +96,51 @@ function writeJsonAtomic(file, data, mode = 0o600) {
   fs.renameSync(tmp, file);
 }
 
+export function normalizePeerWorkbenches(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+    if (!id || seen.has(id)) continue;
+    const name = String(item.name || id).trim().slice(0, 48) || id;
+    let url = '';
+    let parsedPort = 0;
+    const rawUrl = String(item.url || '').trim();
+    if (rawUrl) {
+      const lowered = rawUrl.toLowerCase();
+      if (lowered === 'off' || lowered === 'none' || lowered === 'disabled') {
+        url = 'disabled';
+      } else {
+        try {
+          const u = new URL(rawUrl);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            url = u.toString().replace(/\/+$/, '');
+            if (u.port) parsedPort = Number(u.port) || 0;
+          }
+        } catch {}
+      }
+    }
+    let peerPath = String(item.path || '').trim();
+    if (peerPath) {
+      if (!peerPath.startsWith('/')) peerPath = `/${peerPath}`;
+      if (!peerPath.endsWith('/')) peerPath = `${peerPath}/`;
+      peerPath = peerPath.replace(/\/{2,}/g, '/').slice(0, 120);
+    } else {
+      peerPath = `/${id}/`;
+    }
+    const rawPort = Number(item.localPort);
+    const localPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+      ? rawPort
+      : parsedPort;
+    seen.add(id);
+    out.push({ id, name, url, path: peerPath, localPort });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
 export function initConfig(initialPin = null) {
   ensureDir(CONFIG_DIR, 0o700);
   ensureDir(UPLOADS_DIR, 0o700);
@@ -179,6 +224,7 @@ export function initConfig(initialPin = null) {
     defaultThoughtLevel: 'high',
     quickPhrases: ['继续', '总结当前进度', '运行测试验证', '详细展开说明'],
     peerWorkbenchUrl: '',
+    peerWorkbenches: [],
     publicBaseUrl: '',
     pinnedWorkspaces: [
       ...(fs.existsSync(docsDir) ? [{ name: 'Documents', path: docsDir }] : []),
@@ -213,6 +259,9 @@ export function saveConfig(patch) {
   const cfg = getConfig();
   const nowIso = new Date().toISOString();
   const next = { ...cfg, ...patch };
+  if (patch && 'peerWorkbenches' in patch) {
+    next.peerWorkbenches = normalizePeerWorkbenches(patch.peerWorkbenches);
+  }
   if (Array.isArray(patch?.pinnedWorkspaces)) {
     next.pinnedWorkspacesUpdatedAt = patch.pinnedWorkspacesUpdatedAt || nowIso;
   }
@@ -287,6 +336,7 @@ export function getPublicConfig() {
     defaultModel: cfg.defaultModel,
     defaultThoughtLevel: cfg.defaultThoughtLevel,
     peerWorkbenchUrl: String(cfg.peerWorkbenchUrl || '').trim(),
+    peerWorkbenches: normalizePeerWorkbenches(cfg.peerWorkbenches),
     publicBaseUrl: String(cfg.publicBaseUrl || '').trim(),
     pinnedWorkspaces: effectivePinnedWorkspaces,
     recentWorkspaces: cfg.recentWorkspaces || [],
@@ -708,5 +758,63 @@ export function getNetworkAddresses(port) {
     localhost: `http://127.0.0.1:${port}/`,
     lan,
     tailscale,
+  };
+}
+
+export function issueMobilePairingPayload({ port = DEFAULT_PORT, ip = 'qr-pair', workstationName = '' } = {}) {
+  const now = Date.now();
+  const token = crypto.randomBytes(32).toString('hex');
+  const id = crypto.randomBytes(8).toString('hex');
+  const recentWindowMs = 10 * 60 * 1000;
+
+  // Prune any unused QR pairing token minted from the same IP within the last 10 minutes
+  const sessions = loadAuthSessions().filter((s) => {
+    if (!s.pairedViaQr) return true;
+    const isUnused = s.lastSeen === s.createdAt;
+    const createdMs = Date.parse(s.createdAt || '') || 0;
+    if (isUnused && s.ip === (ip || 'qr-pair') && now - createdMs < recentWindowMs) {
+      return false;
+    }
+    return true;
+  });
+
+  sessions.push({
+    id,
+    tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
+    ip: ip || 'qr-pair',
+    device: 'AWiOS Native',
+    userAgent: 'AWiOS/2.2 (QR-Pairing)',
+    pairedViaQr: true,
+    createdAt: new Date(now).toISOString(),
+    lastSeen: new Date(now).toISOString(),
+    expiresAt: now + SESSION_TTL_MS,
+  });
+  persistAuthSessions(sessions);
+
+  const addrs = getNetworkAddresses(port);
+  const stripSlash = (u = '') => String(u || '').trim().replace(/\/+$/, '');
+  const lanUrl = stripSlash(addrs.lan?.[0]?.url || '');
+  const tailscaleUrl = stripSlash(addrs.tailscale?.[0]?.url || '');
+  const endpoints = [];
+  if (lanUrl) {
+    endpoints.push({ label: '局域网 Wi-Fi', url: lanUrl, kind: 'lan', priority: 1 });
+  }
+  if (tailscaleUrl) {
+    endpoints.push({ label: 'Tailscale', url: tailscaleUrl, kind: 'tailscale', priority: 2 });
+  }
+
+  const hostBase = String(workstationName || os.hostname() || 'Mac')
+    .replace(/\.local$/i, '')
+    .trim() || 'Mac';
+
+  return {
+    schema: 'aw-pair/v1',
+    service: 'antigravity-lan',
+    name: `${hostBase} · AW`,
+    lanUrl,
+    tailscaleUrl,
+    endpoints,
+    token,
+    issuedAt: new Date(now).toISOString(),
   };
 }

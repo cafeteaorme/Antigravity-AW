@@ -5,16 +5,19 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
+  BRIDGE_FILE,
   initConfig,
   getConfig,
   getPublicConfig,
   saveConfig,
+  normalizePeerWorkbenches,
   setPin,
   verifyLoginAsync,
   validateSessionToken,
   listActiveDevices,
   revokeSession,
   revokeAllOtherSessions,
+  issueMobilePairingPayload,
   getBridgeToken,
   getNetworkAddresses,
   loadAnnotationsCache,
@@ -22,6 +25,7 @@ import {
   loadHandoffLinks,
   setHandoffLink,
   getLinkedLanSession,
+  getLinkedDesktopConv,
   markBtwEntriesMerged,
   deleteBtwThreadEntry,
 } from './config.mjs';
@@ -37,6 +41,8 @@ import {
   buildBtwContextFromDesktop,
   registerDesktopBridge,
   getDesktopBridgeStatus,
+  reconnectDesktopBridge,
+  repairDesktopHook,
   getDesktopBridgePort,
   evaluateNewSessionRoute,
   dispatchToDesktop,
@@ -61,6 +67,7 @@ import {
   inspectLocalFileMeta,
   resolveAllowedLocalPath,
   serveLocalBrowseFile,
+  serveImageThumbnailIfRequested,
   proxyLocalHttpService,
 } from './local-link-bridge.mjs';
 import { testBark } from './notify.mjs';
@@ -73,6 +80,7 @@ import {
 import { translatePrismTitle } from './prism-i18n.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_DIR = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 const COOKIE_NAME = 'agylan_sid';
 
@@ -86,6 +94,10 @@ const SSE_RING_CAP = 200;
 const SSE_MAX_BACKPRESSURE_BYTES = 512 * 1024;
 const sseRingBuffer = []; // [{ id, frame }]
 let sseEventSeq = 0;
+const syncDesktopInflight = new Map(); // sessionId -> Promise
+const recentDesktopSyncMap = new Map(); // sessionId -> { desktopId, messageCount, syncedAtMs, payload }
+let lastBridgeFileMtimeMs = 0;
+let lastKnownBridgeOnline = null;
 
 function removeSseClient(res) {
   sseClients.delete(res);
@@ -142,6 +154,30 @@ const sseHeartbeatTimer = setInterval(() => {
     }
   }
 }, 20000);
+sseHeartbeatTimer.unref?.();
+
+// Lightweight bridge keepalive & external desktop-bridge.json update watcher (every 15s when clients connected)
+const bridgeKeepaliveTimer = setInterval(async () => {
+  if (sseClients.size === 0) return;
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(BRIDGE_FILE).mtimeMs;
+  } catch {}
+  if (mtimeMs > 0 && mtimeMs !== lastBridgeFileMtimeMs) {
+    lastBridgeFileMtimeMs = mtimeMs;
+    try {
+      const st = await reconnectDesktopBridge({ projectDir: PROJECT_DIR });
+      lastKnownBridgeOnline = Boolean(st.online);
+      broadcastSse({
+        type: 'desktop_bridge_updated',
+        online: Boolean(st.online),
+        code: st.code,
+        registeredAt: st.registeredAt,
+      });
+    } catch {}
+  }
+}, 15000);
+bridgeKeepaliveTimer.unref?.();
 
 function parseCookies(req) {
   const raw = req.headers.cookie || '';
@@ -221,28 +257,66 @@ function sendJson(res, status, obj, extraHeaders = {}) {
   res.end(body);
 }
 
-function readJsonBody(req, maxBytes = 24 * 1024 * 1024) {
+function formatByteLimit(maxBytes) {
+  if (maxBytes >= 1024 * 1024) {
+    const mb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
+    return `${mb}MB`;
+  }
+  if (maxBytes >= 1024) {
+    return `${Math.round(maxBytes / 1024)}KB`;
+  }
+  return `${maxBytes}B`;
+}
+
+function makeHttpError(message, status = 400, extra = {}) {
+  const err = new Error(message);
+  err.status = status;
+  Object.assign(err, extra);
+  return err;
+}
+
+export function readJsonBody(req, maxBytes = 24 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let settled = false;
+    let tooLarge = false;
     const chunks = [];
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
     req.on('data', (chunk) => {
       size += chunk.length;
+      if (tooLarge) return;
       if (size > maxBytes) {
-        reject(new Error('请求体过大（超过 24MB 限制）'));
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        // Never call req.destroy() abruptly before sending HTTP 413, otherwise reverse proxies (Nginx) return 502
+        finish(makeHttpError(`请求体过大（超过 ${formatByteLimit(maxBytes)} 限制）`, 413, {
+          code: 'PAYLOAD_TOO_LARGE',
+          closeConnection: true,
+        }));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
-      if (chunks.length === 0) return resolve({});
+      if (settled || tooLarge) return;
+      if (chunks.length === 0) return finish(null, {});
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        finish(null, JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch {
-        reject(new Error('无效的 JSON 请求体'));
+        finish(makeHttpError('无效的 JSON 请求体', 400, { code: 'INVALID_JSON' }));
       }
     });
-    req.on('error', reject);
+    req.on('aborted', () => {
+      if (!settled) finish(makeHttpError('客户端中止了请求上传', 400, { code: 'REQUEST_ABORTED' }));
+    });
+    req.on('error', (err) => {
+      if (!settled) finish(err);
+    });
   });
 }
 
@@ -325,7 +399,205 @@ const HANDOFFS_DIR = path.join(os.homedir(), '.config', 'antigravity-workbench',
 const CHANGELOG_PATH = path.resolve(__dirname, '..', 'CHANGELOG.md');
 let changelogCache = { mtimeMs: 0, payload: null };
 const PEER_STATUS_TTL_MS = 10_000;
+const SELF_ENGINE_ID = 'antigravity';
+const SELF_SERVICE_NAME = 'antigravity-lan';
+const AW_PEER_CATALOG = [
+  { id: 'antigravity', name: 'Antigravity', path: '/antigravity/', localPort: 8787, expectedService: 'antigravity-lan' },
+  { id: 'codex', name: 'Codex', path: '/codex/', localPort: 8788, expectedService: 'codex-lan' },
+  { id: 'zcode', name: 'ZCode', path: '/zcode/', localPort: 8789, expectedService: 'zcode-lan' },
+];
+const KNOWN_AW_SERVICES = new Set(AW_PEER_CATALOG.map((p) => p.expectedService));
 let peerStatusCache = { ts: 0, key: '', payload: null };
+let peersStatusCache = { ts: 0, key: '', payload: null };
+
+function resolveMultiPeerSpecs(cfg) {
+  const byId = new Map();
+  for (const base of AW_PEER_CATALOG) {
+    if (base.id === SELF_ENGINE_ID) continue;
+    byId.set(base.id, {
+      id: base.id,
+      name: base.name,
+      path: base.path,
+      localPort: base.localPort,
+      expectedService: base.expectedService,
+      url: '',
+      configured: false,
+      disabled: false,
+    });
+  }
+
+  // Legacy peerWorkbenchUrl overrides the primary legacy peer ('codex')
+  const explicitRaw = String(cfg.peerWorkbenchUrl || process.env.AGY_LAN_PEER_URL || '').trim();
+  const explicitLower = explicitRaw.toLowerCase();
+  const legacySpec = byId.get('codex');
+  if (legacySpec) {
+    if (explicitLower === 'off' || explicitLower === 'disabled' || explicitLower === 'none') {
+      legacySpec.disabled = true;
+      legacySpec.configured = false;
+      legacySpec.url = '';
+    } else if (explicitRaw) {
+      try {
+        const parsed = new URL(explicitRaw);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          legacySpec.url = parsed.toString().replace(/\/+$/, '');
+          legacySpec.configured = true;
+          if (parsed.port) legacySpec.localPort = Number(parsed.port) || legacySpec.localPort;
+          if (parsed.pathname && parsed.pathname !== '/') {
+            legacySpec.path = parsed.pathname.endsWith('/') ? parsed.pathname : `${parsed.pathname}/`;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  // Optional peerWorkbenches overrides / extends peer list
+  const extraPeers = normalizePeerWorkbenches(cfg.peerWorkbenches);
+  for (const entry of extraPeers) {
+    if (entry.id === SELF_ENGINE_ID) continue;
+    const prev = byId.get(entry.id);
+    if (prev) {
+      if (entry.name) prev.name = entry.name;
+      if (entry.path) prev.path = entry.path;
+      if (entry.localPort > 0) prev.localPort = entry.localPort;
+      if (entry.url === 'disabled') {
+        prev.disabled = true;
+        prev.configured = false;
+        prev.url = '';
+      } else if (entry.url) {
+        prev.disabled = false;
+        prev.configured = true;
+        prev.url = entry.url;
+      }
+    } else {
+      const isDisabled = entry.url === 'disabled';
+      byId.set(entry.id, {
+        id: entry.id,
+        name: entry.name || entry.id,
+        path: entry.path || `/${entry.id}/`,
+        localPort: entry.localPort || 0,
+        expectedService: '',
+        url: isDisabled ? '' : (entry.url || ''),
+        configured: Boolean(!isDisabled && entry.url),
+        disabled: isDisabled,
+      });
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+async function probeSinglePeer(spec) {
+  if (spec.disabled) {
+    return {
+      id: spec.id,
+      name: spec.name,
+      path: spec.path,
+      localPort: spec.localPort,
+      configured: false,
+      online: false,
+      version: '',
+      activeCount: 0,
+      pendingCount: 0,
+    };
+  }
+
+  const probeBase = spec.url
+    ? spec.url.replace(/\/+$/, '')
+    : (spec.localPort > 0 ? `http://127.0.0.1:${spec.localPort}` : '');
+
+  if (!probeBase) {
+    return {
+      id: spec.id,
+      name: spec.name,
+      path: spec.path,
+      localPort: spec.localPort,
+      configured: Boolean(spec.configured),
+      online: false,
+      version: '',
+      activeCount: 0,
+      pendingCount: 0,
+      ...(spec.url ? { url: spec.url } : {}),
+    };
+  }
+
+  try {
+    const res = await fetch(`${probeBase}/api/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data || typeof data !== 'object' || data.ok === false) {
+      throw new Error('Unexpected peer health payload');
+    }
+    const svc = String(data.service || '').trim();
+    if (svc === SELF_SERVICE_NAME) {
+      throw new Error('Self-echo peer health rejected');
+    }
+    if (spec.expectedService && svc && svc !== spec.expectedService && svc !== spec.id && KNOWN_AW_SERVICES.has(svc)) {
+      throw new Error(`Mismatched peer service: ${svc}`);
+    }
+    const activeCount = Number(
+      data.activeCount
+      ?? data.activeTurnsCount
+      ?? data.activeSessionsCount
+      ?? data.runningSessionsCount
+      ?? 0,
+    ) || 0;
+    const pendingCount = Number(
+      data.pendingCount
+      ?? data.pendingApprovalsCount
+      ?? data.pendingPermissionsCount
+      ?? 0,
+    ) || 0;
+    const version = String(data.version || '').trim();
+    return {
+      id: spec.id,
+      name: spec.name,
+      path: spec.path,
+      localPort: spec.localPort,
+      configured: true,
+      online: true,
+      version,
+      activeCount,
+      pendingCount,
+      ...(spec.url ? { url: spec.url } : {}),
+    };
+  } catch {
+    return {
+      id: spec.id,
+      name: spec.name,
+      path: spec.path,
+      localPort: spec.localPort,
+      configured: Boolean(spec.configured),
+      online: false,
+      version: '',
+      activeCount: 0,
+      pendingCount: 0,
+      ...(spec.url ? { url: spec.url } : {}),
+    };
+  }
+}
+
+async function fetchPeersStatus({ force = false } = {}) {
+  const cfg = getConfig();
+  const specs = resolveMultiPeerSpecs(cfg);
+  const cacheKey = specs.map((s) => `${s.id}|${s.url}|${s.path}|${s.localPort}|${s.disabled ? 1 : 0}`).join(';');
+  const now = Date.now();
+  if (!force && peersStatusCache.payload && peersStatusCache.key === cacheKey && now - peersStatusCache.ts < PEER_STATUS_TTL_MS) {
+    return peersStatusCache.payload;
+  }
+
+  const peers = await Promise.all(specs.map((spec) => probeSinglePeer(spec)));
+  const payload = {
+    ok: true,
+    self: SELF_ENGINE_ID,
+    peers,
+  };
+  peersStatusCache = { ts: now, key: cacheKey, payload };
+  return payload;
+}
 
 async function fetchPeerStatus({ force = false } = {}) {
   const cfg = getConfig();
@@ -414,22 +686,6 @@ async function fetchPeerStatus({ force = false } = {}) {
 
   peerStatusCache = { ts: now, key: probeBase, payload };
   return payload;
-}
-
-function writeHandoffExtraFields(record, { fromId = '', fromKind = '', fromUrl = '' } = {}) {
-  const enriched = {
-    ...record,
-    fromId: String(fromId || record.sourceId || '').trim(),
-    fromKind: String(fromKind || '').trim(),
-    fromUrl: String(fromUrl || '').trim(),
-  };
-  try {
-    const fp = path.join(HANDOFFS_DIR, `${record.id}.json`);
-    const tmp = `${fp}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`;
-    fs.writeFileSync(tmp, JSON.stringify(enriched, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, fp);
-  } catch {}
-  return enriched;
 }
 
 function enrichHandoffRecordFromDisk(record) {
@@ -632,6 +888,7 @@ function computeServerBuildHash() {
     'js/markdown.js',
     'js/local-link-runtime.js',
     'js/icons.js',
+    'js/qr-svg.js',
     'js/pokespire-ui.js',
     'js/spire-update-guard.js',
   ];
@@ -727,8 +984,18 @@ async function handleApi(req, res, urlObj) {
       return sendJson(res, 401, { ok: false, error: '无效的桥接令牌' });
     }
     const body = await readJsonBody(req, 16384);
-    const result = registerDesktopBridge(body);
-    broadcastSse({ type: 'desktop_bridge_updated', registeredAt: result.registeredAt });
+    const result = await registerDesktopBridge(body);
+    if (result?.skipped) {
+      return sendJson(res, 200, result);
+    }
+    try { lastBridgeFileMtimeMs = fs.statSync(BRIDGE_FILE).mtimeMs; } catch {}
+    lastKnownBridgeOnline = Boolean(result.online);
+    broadcastSse({
+      type: 'desktop_bridge_updated',
+      registeredAt: result.registeredAt || '',
+      online: Boolean(result.online),
+      verified: Boolean(result.verified),
+    });
     return sendJson(res, 200, result);
   }
 
@@ -794,7 +1061,19 @@ async function handleApi(req, res, urlObj) {
     return;
   }
 
-  // --- Settings ---
+  // --- Settings & Mobile QR Pairing ---
+  if (p === '/api/mobile/pair-qr' && method === 'GET') {
+    const payload = issueMobilePairingPayload({
+      port: PORT,
+      ip: getClientIp(req),
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      ...payload,
+      payload,
+    });
+  }
+
   if (p === '/api/settings' && method === 'GET') {
     const catalog = acp.getModelCatalog();
     return sendJson(res, 200, {
@@ -828,6 +1107,12 @@ async function handleApi(req, res, urlObj) {
     if (typeof body.peerWorkbenchUrl === 'string') {
       patch.peerWorkbenchUrl = body.peerWorkbenchUrl.trim();
       peerStatusCache.ts = 0;
+      peersStatusCache.ts = 0;
+    }
+    if (Array.isArray(body.peerWorkbenches)) {
+      patch.peerWorkbenches = normalizePeerWorkbenches(body.peerWorkbenches);
+      peerStatusCache.ts = 0;
+      peersStatusCache.ts = 0;
     }
     if (typeof body.publicBaseUrl === 'string') patch.publicBaseUrl = body.publicBaseUrl.trim();
     if (Array.isArray(body.pinnedWorkspaces)) patch.pinnedWorkspaces = body.pinnedWorkspaces.slice(0, 30);
@@ -884,10 +1169,53 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, data);
   }
 
+  if (p === '/api/models' && method === 'GET') {
+    const force = urlObj.searchParams.get('refresh') === '1' || urlObj.searchParams.get('force') === '1';
+    if (force) {
+      await Promise.allSettled([acp.refreshModelCatalog(true), acp.getQuotaUsage(true)]);
+    } else if (!acp.cliCatalog && !acp.cliCatalogInflight) {
+      acp.refreshModelCatalog(false).catch(() => {});
+    }
+    const catalog = acp.getModelCatalog();
+    return sendJson(res, 200, {
+      ok: true,
+      ...catalog,
+      modelCatalog: catalog,
+    });
+  }
+
+  if (p === '/api/models/refresh' && method === 'POST') {
+    const [, usage] = await Promise.all([
+      acp.refreshModelCatalog(true, { emitEvent: false }).catch(() => acp.getModelCatalog()),
+      acp.getQuotaUsage(true).catch(() => acp.usageCache.data || null),
+    ]);
+    const catalog = acp.getModelCatalog();
+    const effectiveUsage = usage || catalog.usage || null;
+    broadcastSse({
+      type: 'models_updated',
+      refreshedAt: catalog.refreshedAt || new Date().toISOString(),
+      ...catalog,
+      modelCatalog: catalog,
+      usage: effectiveUsage,
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      ...catalog,
+      modelCatalog: catalog,
+      usage: effectiveUsage,
+    });
+  }
+
   // --- Cross-Engine Peer Status & Atomic Handoff Box ---
   if (p === '/api/peer/status' && method === 'GET') {
-    const force = urlObj.searchParams.get('force') === '1';
+    const force = urlObj.searchParams.get('force') === '1' || urlObj.searchParams.get('fresh') === '1';
     const data = await fetchPeerStatus({ force });
+    return sendJson(res, 200, data);
+  }
+
+  if (p === '/api/peers/status' && method === 'GET') {
+    const force = urlObj.searchParams.get('force') === '1' || urlObj.searchParams.get('fresh') === '1';
+    const data = await fetchPeersStatus({ force });
     return sendJson(res, 200, data);
   }
 
@@ -899,7 +1227,7 @@ async function handleApi(req, res, urlObj) {
     if (!fromKind && fromId) {
       fromKind = acp.sessions.has(fromId) ? 'lan' : 'desktop';
     }
-    const fromEngine = String(body.fromEngine || 'antigravity').trim() || 'antigravity';
+    const fromEngine = String(body.fromEngine || body.sourceEngine || 'antigravity').trim() || 'antigravity';
     const fromUrl = String(body.fromUrl || '').trim() || (fromId ? `?conv=${encodeURIComponent(fromId)}` : '');
     let cwd = String(body.cwd || '').trim();
     let title = String(body.title || '').trim();
@@ -923,7 +1251,7 @@ async function handleApi(req, res, urlObj) {
 
     const record = createHandoffRecord({
       fromEngine,
-      toEngine: String(body.toEngine || 'codex').trim() || 'codex',
+      toEngine: String(body.toEngine || body.targetEngine || 'codex').trim() || 'codex',
       cwd,
       title,
       summary,
@@ -972,8 +1300,8 @@ async function handleApi(req, res, urlObj) {
       const ann = annCache[s.sessionId] || {};
       const deskMeta = deskSnap.metaMap.get(s.sessionId) || null;
       const sqlRec = deskSnap.sqlIdx?.summaryById?.get(s.sessionId) || null;
-      const swSnap = getBrainSwarmSnapshot(s.sessionId);
       const isLiveLan = s.status === 'running' || s.status === 'awaiting_permission';
+      const swSnap = getBrainSwarmSnapshot(s.sessionId, { parentRunning: isLiveLan });
 
       const rawLanTitle = (ann.titleManual && ann.title)
         || (deskSnap.online && deskMeta?.title)
@@ -989,10 +1317,14 @@ async function handleApi(req, res, urlObj) {
 
       let modelId = s.modelId || '';
       let hasPendingQuestion = Boolean(s.hasPendingQuestion);
-      if (!s.loaded || !modelId) {
+      let lastFinishedAt = s.lastFinishedAt || '';
+      if (!s.loaded || !modelId || !lastFinishedAt) {
         const tailMeta = peekBrainTranscriptMeta(s.sessionId);
         if (!modelId && tailMeta.model) modelId = tailMeta.model;
         if (!s.loaded && tailMeta.hasPendingQuestion) hasPendingQuestion = true;
+        if (!lastFinishedAt && !isLiveLan && tailMeta.lastResponseMs > 0) {
+          lastFinishedAt = new Date(tailMeta.lastResponseMs).toISOString();
+        }
       }
       const attentionState = s.status === 'awaiting_permission'
         ? 'awaiting_permission'
@@ -1013,7 +1345,11 @@ async function handleApi(req, res, urlObj) {
         title: zhLanTitle,
         originalTitle: rawLanTitle !== zhLanTitle ? rawLanTitle : '',
         modelId,
+        lastFinishedAt,
+        completedAt: lastFinishedAt,
+        lastActivityMs: Number(s.lastActivityMs || Date.parse(s.lastActivityAt || s.updatedAt || '') || 0),
         hasPendingQuestion,
+        pendingPermissionCount: Number(s.pendingPermissionCount || 0),
         attentionState,
         pinned,
         starred,
@@ -1022,7 +1358,7 @@ async function handleApi(req, res, urlObj) {
         hasSwarm: Boolean(swSnap),
         swarmSummary: swSnap ? {
           ...swSnap.summary,
-          isLive: Boolean(isLiveLan || swSnap.isRecentlyActive),
+          isLive: Boolean(swSnap.isLive),
           source: swSnap.source,
         } : null,
       };
@@ -1075,13 +1411,13 @@ async function handleApi(req, res, urlObj) {
     outSession.starred = deskSnap.online && deskMeta ? Boolean(deskMeta.starred) : Boolean(ann.starred);
     outSession.archived = deskSnap.online && deskMeta ? Boolean(deskMeta.archived) : Boolean(ann.archived);
 
-    const swSnap = getBrainSwarmSnapshot(sid);
+    const isLiveLan = outSession.status === 'running' || outSession.status === 'awaiting_permission';
+    const swSnap = getBrainSwarmSnapshot(sid, { parentRunning: isLiveLan });
     if (swSnap) {
       desktopWatcher.watch(sid);
-      const isLiveLan = outSession.status === 'running' || outSession.status === 'awaiting_permission';
       outSession.swarm = {
         ...swSnap.swarm,
-        isLive: Boolean(isLiveLan || swSnap.isRecentlyActive),
+        isLive: Boolean(swSnap.isLive),
       };
     }
     return sendJson(res, 200, { ok: true, session: outSession });
@@ -1089,12 +1425,12 @@ async function handleApi(req, res, urlObj) {
 
   if ((m = p.match(/^\/api\/sessions\/([^/]+)\/swarm$/)) && method === 'GET') {
     const sid = safeDecodeParam(m[1]);
-    const swSnap = getBrainSwarmSnapshot(sid);
-    if (swSnap) desktopWatcher.watch(sid);
     const liveMem = acp.sessions.get(sid);
     const isLiveLan = Boolean(liveMem && (liveMem.status === 'running' || liveMem.status === 'awaiting_permission'));
+    const swSnap = getBrainSwarmSnapshot(sid, { parentRunning: isLiveLan });
+    if (swSnap) desktopWatcher.watch(sid);
     const swarmOut = swSnap?.swarm
-      ? { ...swSnap.swarm, isLive: Boolean(isLiveLan || swSnap.isRecentlyActive) }
+      ? { ...swSnap.swarm, isLive: Boolean(swSnap.isLive) }
       : null;
     return sendJson(res, 200, { ok: true, swarm: swarmOut });
   }
@@ -1216,16 +1552,25 @@ async function handleApi(req, res, urlObj) {
     const includeArchived = urlObj.searchParams.get('archived') === '1';
     const searchQuery = urlObj.searchParams.get('q') || '';
     const data = await listDesktopConversations(limit, { includeArchived, searchQuery });
-    // Sync live ACP session running/attention state onto Desktop & CLI-originated Swarms
+    // Sync live ACP session running/attention/completion state onto Desktop & CLI-originated Swarms
     for (const c of data.conversations || []) {
       const mem = acp.sessions.get(c.id) || (c.linkedLanSessionId ? acp.sessions.get(c.linkedLanSessionId) : null);
       if (mem) {
         const ser = acp.serializeSession(mem);
+        c.pendingPermissionCount = Number(ser.pendingPermissionCount || 0);
+        if (ser.lastFinishedAt && (!c.lastFinishedAt || Date.parse(ser.lastFinishedAt) > Date.parse(c.lastFinishedAt))) {
+          c.lastFinishedAt = ser.lastFinishedAt;
+          c.completedAt = ser.lastFinishedAt;
+        }
+        if (ser.lastActivityMs && ser.lastActivityMs > (c.lastActivityMs || 0)) {
+          c.lastActivityMs = ser.lastActivityMs;
+          c.lastActivityAt = ser.lastActivityAt;
+          c.updatedAt = ser.updatedAt;
+        }
         if (ser.status === 'running' || ser.status === 'awaiting_permission') {
           c.isActive = true;
           c.runState = 'RUN_STATE_RUNNING';
           c.attentionState = ser.status === 'awaiting_permission' ? 'awaiting_permission' : 'running';
-          if (c.swarmSummary) c.swarmSummary.isLive = true;
         } else if (ser.hasPendingQuestion) {
           c.hasPendingQuestion = true;
           c.attentionState = 'awaiting_confirm';
@@ -1248,6 +1593,23 @@ async function handleApi(req, res, urlObj) {
         try {
           linkedSession = await acp.loadSession(conv.linkedLanSessionId, conv.workspacePath || '');
         } catch {}
+      }
+    }
+    if (linkedSession) {
+      conv.pendingPermissionCount = Number(linkedSession.pendingPermissionCount || 0);
+      if (linkedSession.lastFinishedAt && (!conv.lastFinishedAt || Date.parse(linkedSession.lastFinishedAt) > Date.parse(conv.lastFinishedAt))) {
+        conv.lastFinishedAt = linkedSession.lastFinishedAt;
+        conv.completedAt = linkedSession.lastFinishedAt;
+      }
+      if (linkedSession.status === 'awaiting_permission') {
+        conv.attentionState = 'awaiting_permission';
+        conv.isActive = true;
+      } else if (linkedSession.status === 'running') {
+        conv.attentionState = 'running';
+        conv.isActive = true;
+      } else if (linkedSession.hasPendingQuestion && !conv.isActive) {
+        conv.hasPendingQuestion = true;
+        conv.attentionState = 'awaiting_confirm';
       }
     }
     return sendJson(res, 200, { conversation: conv, linkedSession });
@@ -1371,12 +1733,50 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (p === '/api/desktop/bridge/status' && method === 'GET') {
-    const status = await getDesktopBridgeStatus();
+    const force = urlObj.searchParams.get('force') === '1';
+    const status = await getDesktopBridgeStatus({ force, projectDir: PROJECT_DIR });
+    lastKnownBridgeOnline = Boolean(status.online);
     return sendJson(res, 200, status);
   }
 
+  if ((p === '/api/desktop/bridge/reconnect' || p === '/api/desktop/bridge/probe') && method === 'POST') {
+    const prevOnline = lastKnownBridgeOnline;
+    const status = await reconnectDesktopBridge({ projectDir: PROJECT_DIR });
+    lastKnownBridgeOnline = Boolean(status.online);
+    if (prevOnline !== lastKnownBridgeOnline || status.online) {
+      broadcastSse({
+        type: 'desktop_bridge_updated',
+        online: Boolean(status.online),
+        code: status.code,
+        registeredAt: status.registeredAt,
+      });
+    }
+    return sendJson(res, 200, status);
+  }
+
+  if (p === '/api/desktop/bridge/repair-hook' && method === 'POST') {
+    const hookRes = repairDesktopHook(PROJECT_DIR);
+    const status = await reconnectDesktopBridge({ projectDir: PROJECT_DIR });
+    lastKnownBridgeOnline = Boolean(status.online);
+    broadcastSse({
+      type: 'desktop_bridge_updated',
+      online: Boolean(status.online),
+      code: status.code,
+      hookInstalled: hookRes.hookInstalled,
+      hookUpToDate: hookRes.hookUpToDate,
+      registeredAt: status.registeredAt,
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      hookInstalled: hookRes.hookInstalled,
+      hookUpToDate: hookRes.hookUpToDate,
+      hooksPath: hookRes.hooksPath,
+      status,
+    });
+  }
+
   if (p === '/api/desktop/dispatch' && method === 'POST') {
-    const body = await readJsonBody(req, 65536);
+    const body = await readJsonBody(req, 512 * 1024);
     const result = await dispatchToDesktop(body);
     if (result.ok && result.id) {
       desktopWatcher.watch(result.id);
@@ -1388,7 +1788,7 @@ async function handleApi(req, res, urlObj) {
   // --- One-Click Sync LAN Session (or Linked Continuation) to Desktop Antigravity ---
   if ((m = p.match(/^\/api\/sessions\/([^/]+)\/sync-to-desktop$/)) && method === 'POST') {
     const sessionId = safeDecodeParam(m[1]);
-    const body = await readJsonBody(req, 65536);
+    const body = await readJsonBody(req, 256 * 1024);
     const mode = body.mode === 'continue' ? 'continue' : 'archive';
     const followUp = String(body.followUp || '').trim();
     const archiveSource = Boolean(body.archiveSource);
@@ -1441,46 +1841,102 @@ async function handleApi(req, res, urlObj) {
       });
     }
 
-    const routeDecision = await evaluateNewSessionRoute({ cwd, preferredRoute: 'desktop' }).catch(() => null);
-    const model = String(body.model || extracted.modelId || 'pro').trim() || 'pro';
-    const thoughtLevel = String(body.thoughtLevel || extracted.thoughtLevel || '').trim();
+    const forceNew = Boolean(body.forceNew);
+    const curMsgCount = Number(extracted.messageCount || 0);
 
-    const result = await dispatchToDesktop({
-      title,
-      model,
-      thoughtLevel,
-      prompt: syncPrompt,
-      projectId: String(body.projectId || routeDecision?.matchedProjectId || '').trim(),
-      cwd,
-    });
-
-    if (!result.ok) {
-      return sendJson(res, 503, {
-        ...result,
-        syncPrompt,
-        title,
-        cwd,
-        messageCount: extracted.messageCount || 0,
+    // 1. Deduplicate concurrent double-clicks for the same sessionId
+    if (!forceNew && syncDesktopInflight.has(sessionId)) {
+      const inflightRes = await syncDesktopInflight.get(sessionId);
+      return sendJson(res, inflightRes.ok ? 200 : 503, {
+        ...inflightRes,
+        deduplicated: Boolean(inflightRes.ok),
       });
     }
 
-    if (result.id) {
-      setHandoffLink(result.id, sessionId);
-      desktopWatcher.watch(result.id);
-      broadcastSse({ type: 'desktop_conversation_updated', conversationId: result.id });
-    }
-    if (archiveSource) {
-      upsertAnnotation(sessionId, { archived: true });
-      broadcastSse({ type: 'sessions_changed' });
+    // 2. Deduplicate repeated sync of an unchanged session that already synced to Desktop
+    const existingDesktopId = getLinkedDesktopConv(sessionId);
+    const recentSync = recentDesktopSyncMap.get(sessionId);
+    if (
+      !forceNew
+      && existingDesktopId
+      && recentSync
+      && recentSync.desktopId === existingDesktopId
+      && (Date.now() - recentSync.syncedAtMs < 30_000 || (curMsgCount > 0 && curMsgCount <= recentSync.messageCount && !followUp))
+    ) {
+      return sendJson(res, 200, {
+        ...recentSync.payload,
+        ok: true,
+        online: true,
+        deduplicated: true,
+        id: existingDesktopId,
+        linkedDesktopId: existingDesktopId,
+        sourceSessionId: sessionId,
+        syncPrompt,
+      });
     }
 
-    return sendJson(res, 200, {
-      ...result,
-      sourceSessionId: sessionId,
-      archivedSource: archiveSource,
-      messageCount: extracted.messageCount || 0,
-      syncPrompt,
+    const runSyncPromise = (async () => {
+      const routeDecision = await evaluateNewSessionRoute({ cwd, preferredRoute: 'desktop' }).catch(() => null);
+      const model = String(body.model || extracted.modelId || 'pro').trim() || 'pro';
+      const thoughtLevel = String(body.thoughtLevel || extracted.thoughtLevel || '').trim();
+
+      const result = await dispatchToDesktop({
+        title,
+        model,
+        thoughtLevel,
+        prompt: syncPrompt,
+        projectId: String(body.projectId || routeDecision?.matchedProjectId || '').trim(),
+        cwd,
+      });
+
+      if (!result.ok) {
+        return {
+          ...result,
+          syncPrompt,
+          title,
+          cwd,
+          messageCount: curMsgCount,
+        };
+      }
+
+      if (result.id) {
+        setHandoffLink(result.id, sessionId);
+        desktopWatcher.watch(result.id);
+        broadcastSse({ type: 'desktop_conversation_updated', conversationId: result.id });
+      }
+      if (archiveSource) {
+        upsertAnnotation(sessionId, { archived: true });
+        broadcastSse({ type: 'sessions_changed' });
+      }
+
+      const finalPayload = {
+        ...result,
+        linkedDesktopId: result.id || '',
+        sourceSessionId: sessionId,
+        archivedSource: archiveSource,
+        messageCount: curMsgCount,
+        syncPrompt,
+      };
+      if (result.id) {
+        recentDesktopSyncMap.set(sessionId, {
+          desktopId: result.id,
+          messageCount: curMsgCount,
+          syncedAtMs: Date.now(),
+          payload: finalPayload,
+        });
+        if (recentDesktopSyncMap.size > 100) {
+          const oldest = recentDesktopSyncMap.keys().next().value;
+          if (oldest) recentDesktopSyncMap.delete(oldest);
+        }
+      }
+      return finalPayload;
+    })().finally(() => {
+      syncDesktopInflight.delete(sessionId);
     });
+
+    syncDesktopInflight.set(sessionId, runSyncPromise);
+    const syncOutcome = await runSyncPromise;
+    return sendJson(res, syncOutcome.ok ? 200 : 503, syncOutcome);
   }
 
   // --- Workspace Git (Read-Only) & Fuzzy Search ---
@@ -1546,6 +2002,10 @@ async function handleApi(req, res, urlObj) {
     };
     if (ext === '.svg') extraHeaders['Content-Security-Policy'] = 'sandbox';
     else if (ext === '.html' || ext === '.htm') extraHeaders['Content-Security-Policy'] = 'sandbox allow-scripts allow-forms allow-downloads allow-popups';
+    const thumb = urlObj.searchParams.get('thumb');
+    if (thumb && await serveImageThumbnailIfRequested(req, res, check.realPath, thumb, { stat: check.stat, extraHeaders })) {
+      return;
+    }
     return serveStaticFile(req, res, check.realPath, extraHeaders);
   }
 
@@ -1563,7 +2023,8 @@ async function handleApi(req, res, urlObj) {
   if (p.startsWith('/api/fs/browse/') && (method === 'GET' || method === 'HEAD')) {
     const subPath = p.slice('/api/fs/browse/'.length);
     const download = urlObj.searchParams.get('download') === '1';
-    return serveLocalBrowseFile(req, res, subPath, getExtraAllowedRoots(), { download });
+    const thumb = urlObj.searchParams.get('thumb');
+    return serveLocalBrowseFile(req, res, subPath, getExtraAllowedRoots(), { download, thumb });
   }
 
   if ((m = p.match(/^\/api\/local-proxy\/(\d+)(\/.*)?$/))) {
@@ -1599,6 +2060,10 @@ async function handleApi(req, res, urlObj) {
       const asciiFallback = baseName.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
       extraHeaders['Content-Security-Policy'] = 'sandbox';
       extraHeaders['Content-Disposition'] = `attachment; filename="${asciiFallback || 'upload'}"; filename*=UTF-8''${encodeURIComponent(baseName)}`;
+    }
+    const thumb = urlObj.searchParams.get('thumb');
+    if (thumb && await serveImageThumbnailIfRequested(req, res, full, thumb, { extraHeaders })) {
+      return;
     }
     return serveStaticFile(req, res, full, extraHeaders);
   }
@@ -1637,7 +2102,12 @@ const server = http.createServer(async (req, res) => {
     if (!res.headersSent) {
       const rawStatus = Number(err?.status || err?.statusCode || 500);
       const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-      sendJson(res, status, { ok: false, error: err?.message || '服务器内部错误' });
+      const extraHeaders = (status === 413 || err?.closeConnection) ? { Connection: 'close' } : {};
+      sendJson(res, status, {
+        ok: false,
+        ...(err?.code ? { code: err.code } : {}),
+        error: err?.message || '服务器内部错误',
+      }, extraHeaders);
     } else {
       try { res.end(); } catch {}
     }
@@ -1650,6 +2120,7 @@ function gracefulShutdown(signal) {
   shuttingDown = true;
   console.log(`[antigravity-lan] 收到 ${signal}，正在优雅关闭...`);
   clearInterval(sseHeartbeatTimer);
+  clearInterval(bridgeKeepaliveTimer);
   desktopWatcher.stop?.();
   for (const client of [...sseClients]) {
     removeSseClient(client);
@@ -1669,9 +2140,14 @@ function gracefulShutdown(signal) {
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
-server.listen(PORT, HOST, () => {
-  const addrs = getNetworkAddresses(PORT);
-  console.log(`[antigravity-lan v${APP_VERSION}] 服务已启动 -> ${addrs.localhost}`);
-  for (const l of addrs.lan) console.log(`[antigravity-lan] 局域网 Wi-Fi -> ${l.url}`);
-  for (const t of addrs.tailscale) console.log(`[antigravity-lan] Tailscale    -> ${t.url}`);
-});
+if (process.env.AGY_LAN_TEST_NO_LISTEN !== '1') {
+  server.listen(PORT, HOST, () => {
+    const addrs = getNetworkAddresses(PORT);
+    console.log(`[antigravity-lan v${APP_VERSION}] 服务已启动 -> ${addrs.localhost}`);
+    for (const l of addrs.lan) console.log(`[antigravity-lan] 局域网 Wi-Fi -> ${l.url}`);
+    for (const t of addrs.tailscale) console.log(`[antigravity-lan] Tailscale    -> ${t.url}`);
+    // Non-blocking background warm-up for live `agy models` & `agy usage --json` + initial bridge mtime snapshot
+    try { lastBridgeFileMtimeMs = fs.statSync(BRIDGE_FILE).mtimeMs; } catch {}
+    acp.warmupCatalogAndUsage().catch(() => {});
+  });
+}

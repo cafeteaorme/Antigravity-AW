@@ -625,3 +625,366 @@ export function initLocalLinkRuntime(opts = {}) {
 
   refreshNetworkContext({ force: true });
 }
+
+// --- Shared Full-Gesture Image Lightbox Engine (Apple Trackpad + Touch + Pointer + Keyboard) ---
+// GPU translate3d + scale on a fixed-height viewport stage; zero overflow:auto scroll locking.
+export function createImageLightboxController(opts = {}) {
+  const overlay = opts.overlay || null;
+  const stage = opts.stage || overlay;
+  const img = opts.img || null;
+  const downloadEl = opts.downloadEl || null;
+  const closeEl = opts.closeEl || null;
+  const zoomInEl = opts.zoomInEl || null;
+  const zoomOutEl = opts.zoomOutEl || null;
+  const zoomResetEl = opts.zoomResetEl || null;
+  const zoomReadoutEl = opts.zoomReadoutEl || null;
+  const onOpen = typeof opts.onOpen === 'function' ? opts.onOpen : null;
+  const onClose = typeof opts.onClose === 'function' ? opts.onClose : null;
+  const onToggleFeedback = typeof opts.onToggleFeedback === 'function' ? opts.onToggleFeedback : null;
+
+  const MIN_SCALE = 0.5;
+  const MAX_SCALE = 8;
+  const DBL_ZOOM_SCALE = 2.5;
+
+  const st = {
+    open: false,
+    scale: 1,
+    tx: 0,
+    ty: 0,
+    dragging: false,
+    dragPointerId: null,
+    dragStartX: 0,
+    dragStartY: 0,
+    dragBaseTx: 0,
+    dragBaseTy: 0,
+    didDrag: false,
+    gestureStartScale: 1,
+    gestureAnchorX: 0,
+    gestureAnchorY: 0,
+    pinchActive: false,
+    pinchStartDist: 0,
+    pinchStartScale: 1,
+    pinchStartTx: 0,
+    pinchStartTy: 0,
+    pinchStartMidX: 0,
+    pinchStartMidY: 0,
+    lastTapAt: 0,
+    lastTapX: 0,
+    lastTapY: 0,
+  };
+
+  function isPointInsideImg(clientX, clientY) {
+    if (!img || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+    const r = img.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    return clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom;
+  }
+
+  function clampScale(s) {
+    return Math.min(MAX_SCALE, Math.max(MIN_SCALE, s));
+  }
+
+  function clampPan(tx, ty, scale) {
+    if (!stage || !img) return { tx, ty };
+    if (scale <= 1.01) return { tx: 0, ty: 0 };
+    const sr = stage.getBoundingClientRect();
+    const baseW = img.offsetWidth || sr.width * 0.8;
+    const baseH = img.offsetHeight || sr.height * 0.8;
+    const maxX = Math.max(80, (baseW * scale - sr.width) / 2 + 80);
+    const maxY = Math.max(80, (baseH * scale - sr.height) / 2 + 80);
+    return {
+      tx: Math.max(-maxX, Math.min(maxX, tx)),
+      ty: Math.max(-maxY, Math.min(maxY, ty)),
+    };
+  }
+
+  function applyTransform(animate = false) {
+    if (!img) return;
+    img.classList.toggle('is-animating', Boolean(animate));
+    img.style.transform = `translate3d(${st.tx.toFixed(2)}px, ${st.ty.toFixed(2)}px, 0) scale(${st.scale.toFixed(4)})`;
+    img.dataset.zoomed = st.scale > 1.02 ? '1' : '0';
+    if (stage) {
+      stage.classList.toggle('is-zoomed', st.scale > 1.02);
+      stage.classList.toggle('is-dragging', st.dragging);
+    }
+    if (zoomReadoutEl) {
+      zoomReadoutEl.textContent = `${Math.round(st.scale * 100)}%`;
+    }
+  }
+
+  function zoomToAt(nextScale, clientX, clientY, animate = false) {
+    if (!stage) return;
+    const clamped = clampScale(nextScale);
+    const rect = stage.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const ax = Number.isFinite(clientX) ? clientX : cx;
+    const ay = Number.isFinite(clientY) ? clientY : cy;
+    const prevScale = st.scale || 1;
+    const ratio = clamped / prevScale;
+    const rawTx = (ax - cx) * (1 - ratio) + st.tx * ratio;
+    const rawTy = (ay - cy) * (1 - ratio) + st.ty * ratio;
+    st.scale = clamped;
+    const p = clampPan(rawTx, rawTy, clamped);
+    st.tx = p.tx;
+    st.ty = p.ty;
+    applyTransform(animate);
+  }
+
+  function reset(animate = true) {
+    st.scale = 1;
+    st.tx = 0;
+    st.ty = 0;
+    st.dragging = false;
+    st.dragPointerId = null;
+    applyTransform(animate);
+  }
+
+  function toggleDoubleTapZoom(clientX, clientY) {
+    if (st.scale > 1.15) {
+      reset(true);
+      onToggleFeedback?.(false);
+    } else {
+      zoomToAt(DBL_ZOOM_SCALE, clientX, clientY, true);
+      onToggleFeedback?.(true);
+    }
+  }
+
+  function open(src) {
+    if (!overlay || !img || !src) return;
+    st.open = true;
+    st.didDrag = false;
+    img.src = src;
+    if (downloadEl) downloadEl.href = src;
+    overlay.classList.remove('hidden');
+    reset(false);
+    onOpen?.();
+  }
+
+  function close() {
+    if (!overlay || overlay.classList.contains('hidden')) return;
+    st.open = false;
+    st.dragging = false;
+    st.pinchActive = false;
+    overlay.classList.add('hidden');
+    if (img) {
+      img.removeAttribute('src');
+      img.style.transform = '';
+      img.dataset.zoomed = '0';
+    }
+    onClose?.();
+  }
+
+  if (overlay && stage && img && !overlay.dataset.awLightboxBound) {
+    overlay.dataset.awLightboxBound = '1';
+
+    closeEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      close();
+    });
+    zoomInEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      zoomToAt(st.scale * 1.3, NaN, NaN, true);
+    });
+    zoomOutEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      zoomToAt(st.scale / 1.3, NaN, NaN, true);
+    });
+    zoomResetEl?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      reset(true);
+    });
+
+    // 1. Trackpad Pinch-Zoom (wheel + ctrlKey/metaKey) & Zoomed 2-Finger Omnidirectional Pan
+    stage.addEventListener('wheel', (e) => {
+      if (!st.open) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.ctrlKey || e.metaKey) {
+        // Apple trackpad pinch emits wheel with ctrlKey=true; smooth exponential factor
+        const delta = Math.max(-80, Math.min(80, e.deltaY));
+        const factor = Math.exp(-delta * 0.01);
+        zoomToAt(st.scale * factor, e.clientX, e.clientY, false);
+        return;
+      }
+      if (st.scale > 1.02) {
+        const p = clampPan(st.tx - e.deltaX, st.ty - e.deltaY, st.scale);
+        st.tx = p.tx;
+        st.ty = p.ty;
+        applyTransform(false);
+      } else if (e.deltaMode === 1 && Math.abs(e.deltaY) > 0) {
+        // Discrete line-mode mouse wheel zoom fallback when not zoomed (never misfires on Mac trackpad pixel scroll)
+        const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+        zoomToAt(st.scale * factor, e.clientX, e.clientY, false);
+      }
+    }, { passive: false });
+
+    // 2. Safari Native Trackpad / iPadOS Gesture Events
+    stage.addEventListener('gesturestart', (e) => {
+      if (!st.open) return;
+      e.preventDefault();
+      st.gestureStartScale = st.scale;
+      st.gestureAnchorX = e.clientX;
+      st.gestureAnchorY = e.clientY;
+    }, { passive: false });
+    stage.addEventListener('gesturechange', (e) => {
+      if (!st.open) return;
+      e.preventDefault();
+      const targetScale = st.gestureStartScale * (Number(e.scale) || 1);
+      zoomToAt(targetScale, e.clientX || st.gestureAnchorX, e.clientY || st.gestureAnchorY, false);
+    }, { passive: false });
+    stage.addEventListener('gestureend', (e) => {
+      if (!st.open) return;
+      e.preventDefault();
+      if (st.scale < 1.02) reset(true);
+    }, { passive: false });
+
+    // 3. Touch Two-Finger Pinch Zoom + Simultaneous Pan + Double-Tap
+    stage.addEventListener('touchstart', (e) => {
+      if (!st.open) return;
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        st.dragging = false;
+        st.pinchActive = true;
+        const [t0, t1] = e.touches;
+        st.pinchStartDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY) || 1;
+        st.pinchStartScale = st.scale;
+        st.pinchStartTx = st.tx;
+        st.pinchStartTy = st.ty;
+        st.pinchStartMidX = (t0.clientX + t1.clientX) / 2;
+        st.pinchStartMidY = (t0.clientY + t1.clientY) / 2;
+      } else if (e.touches.length === 1) {
+        const now = Date.now();
+        const t = e.touches[0];
+        if (now - st.lastTapAt < 300 && Math.hypot(t.clientX - st.lastTapX, t.clientY - st.lastTapY) < 36) {
+          e.preventDefault();
+          st.lastTapAt = 0;
+          toggleDoubleTapZoom(t.clientX, t.clientY);
+        } else {
+          st.lastTapAt = now;
+          st.lastTapX = t.clientX;
+          st.lastTapY = t.clientY;
+        }
+      }
+    }, { passive: false });
+
+    stage.addEventListener('touchmove', (e) => {
+      if (!st.open) return;
+      if (e.touches.length === 2 && st.pinchActive) {
+        e.preventDefault();
+        const [t0, t1] = e.touches;
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY) || 1;
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        const nextScale = clampScale(st.pinchStartScale * (dist / st.pinchStartDist));
+        const rect = stage.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const ratio = nextScale / (st.pinchStartScale || 1);
+        const rawTx = (st.pinchStartMidX - cx) * (1 - ratio) + st.pinchStartTx * ratio + (midX - st.pinchStartMidX);
+        const rawTy = (st.pinchStartMidY - cy) * (1 - ratio) + st.pinchStartTy * ratio + (midY - st.pinchStartMidY);
+        st.scale = nextScale;
+        const p = clampPan(rawTx, rawTy, nextScale);
+        st.tx = p.tx;
+        st.ty = p.ty;
+        applyTransform(false);
+      }
+    }, { passive: false });
+
+    stage.addEventListener('touchend', (e) => {
+      if (e.touches.length < 2 && st.pinchActive) {
+        st.pinchActive = false;
+        if (st.scale < 1.02) reset(true);
+      }
+    });
+
+    // 4. Mouse / Single-Finger Pointer Omnidirectional Drag Pan
+    stage.addEventListener('pointerdown', (e) => {
+      if (!st.open || st.pinchActive) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.target.closest?.('.lightbox-bar')) return;
+      st.didDrag = false;
+      if (st.scale > 1.02) {
+        st.dragging = true;
+        st.dragPointerId = e.pointerId;
+        st.dragStartX = e.clientX;
+        st.dragStartY = e.clientY;
+        st.dragBaseTx = st.tx;
+        st.dragBaseTy = st.ty;
+        stage.setPointerCapture?.(e.pointerId);
+        applyTransform(false);
+      }
+    });
+
+    stage.addEventListener('pointermove', (e) => {
+      if (!st.open || !st.dragging || st.dragPointerId !== e.pointerId || st.pinchActive) return;
+      const dx = e.clientX - st.dragStartX;
+      const dy = e.clientY - st.dragStartY;
+      if (Math.hypot(dx, dy) > 4) st.didDrag = true;
+      const p = clampPan(st.dragBaseTx + dx, st.dragBaseTy + dy, st.scale);
+      st.tx = p.tx;
+      st.ty = p.ty;
+      applyTransform(false);
+    });
+
+    const endDrag = (e) => {
+      if (st.dragging && st.dragPointerId === e.pointerId) {
+        st.dragging = false;
+        st.dragPointerId = null;
+        try { stage.releasePointerCapture?.(e.pointerId); } catch {}
+        applyTransform(false);
+      }
+    };
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+
+    // 5. Double-click zoom toggle on stage (works reliably even after pointer capture) & backdrop-only click to close
+    stage.addEventListener('dblclick', (e) => {
+      if (!st.open) return;
+      if (e.target.closest?.('.lightbox-bar')) return;
+      if (!isPointInsideImg(e.clientX, e.clientY)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      toggleDoubleTapZoom(e.clientX, e.clientY);
+    });
+
+    stage.addEventListener('click', (e) => {
+      if (!st.open) return;
+      if (e.target.closest?.('.lightbox-bar')) return;
+      if (st.didDrag) {
+        st.didDrag = false;
+        return;
+      }
+      // Close ONLY when clicking strictly outside the rendered image rect (never closes on image click/dblclick)
+      if (!isPointInsideImg(e.clientX, e.clientY)) {
+        close();
+      }
+    });
+
+    // 6. Keyboard shortcuts (+ / - / 0 / Arrows) while Lightbox is open
+    document.addEventListener('keydown', (e) => {
+      if (!st.open) return;
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        zoomToAt(st.scale * 1.25, NaN, NaN, true);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        zoomToAt(st.scale / 1.25, NaN, NaN, true);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        reset(true);
+      } else if (st.scale > 1.02 && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        e.preventDefault();
+        const step = 80;
+        const dx = e.key === 'ArrowLeft' ? step : e.key === 'ArrowRight' ? -step : 0;
+        const dy = e.key === 'ArrowUp' ? step : e.key === 'ArrowDown' ? -step : 0;
+        const p = clampPan(st.tx + dx, st.ty + dy, st.scale);
+        st.tx = p.tx;
+        st.ty = p.ty;
+        applyTransform(true);
+      }
+    });
+  }
+
+  return { open, close, reset, isOpen: () => st.open };
+}

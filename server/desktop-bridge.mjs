@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import {
   BRIDGE_FILE,
+  CONFIG_DIR,
   loadAnnotationsCache,
   upsertAnnotation,
   syncAnnotationsFromService,
@@ -14,13 +16,75 @@ import {
 import { isQuestionToolName, parseAskQuestionPayload, parseDesktopQuestionResult } from './question-parser.mjs';
 import { loadGrillCardsMap } from './workbench-bridge.mjs';
 import { translatePrismTitle, translatePrismTool } from './prism-i18n.mjs';
+import { normalizeModelSlugAlias, parseCompositeModelId } from './acp-manager.mjs';
+import { resolveAttachmentUploadPath } from './workspace.mjs';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PROJECT_DIR = path.resolve(__dirname, '..');
+const HOOKS_JSON_PATH = path.join(os.homedir(), '.gemini', 'config', 'hooks.json');
 const ANTIGRAVITY_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const ANTIGRAVITY_CLI_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli');
 const BRAIN_DIR = path.join(ANTIGRAVITY_DIR, 'brain');
 const CLI_BRAIN_DIR = path.join(ANTIGRAVITY_CLI_DIR, 'brain');
 const SUMMARIES_DB_PATH = path.join(ANTIGRAVITY_DIR, 'conversation_summaries.db');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UTILITY_SWARM_NAME_RE = /^(?:monitor|narrator|swarm[-_]?monitor|watchdog)$/i;
+const SWARM_ACTIVE_WINDOW_MS = 5 * 60 * 1000;
+const EFFORT_SUFFIX_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i;
+
+export function isUtilitySwarmMember(member = {}) {
+  const role = String(member?.role || '').trim().toLowerCase();
+  const name = String(member?.name || '').trim();
+  if (role === 'coordinator' || role === 'monitor' || role === 'narrator') return true;
+  if (UTILITY_SWARM_NAME_RE.test(name)) return true;
+  return false;
+}
+
+export function normalizeSwarmMemberState(member = {}) {
+  if (member?.killed) return 'killed';
+  const raw = String(member?.state || member?.phase || member?.desiredState || member?.desired_state || '').trim().toUpperCase();
+  if (raw === 'RUNNING' || raw === 'WORKING' || raw === 'ACTIVE') return 'working';
+  if (raw === 'WAITING' || raw === 'IDLE') return 'waiting';
+  if (raw === 'STOPPED' || raw === 'PAUSED') return 'stopped';
+  if (raw === 'FINISHED' || raw === 'DONE' || raw === 'COMPLETED') return 'finished';
+  return 'waiting';
+}
+
+export function classifySwarmState(swarm, {
+  now = Date.now(),
+  parentRunning = false,
+  latestActivityMs = 0,
+  activeWindowMs = SWARM_ACTIVE_WINDOW_MS,
+} = {}) {
+  const members = Array.isArray(swarm?.members) ? swarm.members : [];
+  let workingWorkers = 0;
+  let aliveWorkMembers = 0;
+  let nonUtilityWorkers = 0;
+
+  for (const m of members) {
+    if (isUtilitySwarmMember(m)) continue;
+    nonUtilityWorkers += 1;
+    const st = normalizeSwarmMemberState(m);
+    if (st === 'working') {
+      workingWorkers += 1;
+      aliveWorkMembers += 1;
+    } else if (st === 'waiting') {
+      aliveWorkMembers += 1;
+    }
+  }
+
+  const hasFreshActivity = latestActivityMs > 0 && (now - latestActivityMs) < activeWindowMs;
+  const isLive = (workingWorkers > 0 && (hasFreshActivity || latestActivityMs === 0))
+    || (Boolean(parentRunning) && aliveWorkMembers > 0 && (hasFreshActivity || latestActivityMs === 0));
+
+  return {
+    isLive,
+    activeWorkers: isLive ? workingWorkers : 0,
+    workingWorkers,
+    aliveWorkMembers,
+    nonUtilityWorkers,
+  };
+}
 
 export function resolveBrainDir(convId) {
   if (!UUID_RE.test(String(convId || ''))) return null;
@@ -31,7 +95,7 @@ export function resolveBrainDir(convId) {
   return null;
 }
 
-export function getBrainSwarmSnapshot(convId) {
+export function getBrainSwarmSnapshot(convId, { parentRunning = false } = {}) {
   const found = resolveBrainDir(convId);
   if (!found) return null;
   const swarm = getSwarmInfo(found.dir);
@@ -48,9 +112,9 @@ export function getBrainSwarmSnapshot(convId) {
     const tm = fs.statSync(path.join(found.dir, '.system_generated', 'logs', 'transcript.jsonl')).mtimeMs;
     if (tm > latestActivityMs) latestActivityMs = tm;
   } catch {}
-  // Also check active non-killed worker transcripts
+  // Only check active non-killed non-utility worker transcripts so monitor polling doesn't keep swarm artificially live
   for (const m of swarm.members || []) {
-    if (m.killed || !m.conversationId || m.conversationId === convId) continue;
+    if (m.killed || isUtilitySwarmMember(m) || !m.conversationId || m.conversationId === convId) continue;
     const wBrain = resolveBrainDir(m.conversationId);
     if (!wBrain) continue;
     try {
@@ -59,27 +123,62 @@ export function getBrainSwarmSnapshot(convId) {
     } catch {}
   }
   const now = Date.now();
-  const isRecentlyActive = swarm.activeWorkers > 0 && (now - latestActivityMs) < 5 * 60 * 1000;
+  const stateInfo = classifySwarmState(swarm, { now, parentRunning, latestActivityMs });
+  const isLive = stateInfo.isLive;
+  swarm.isLive = isLive;
+  swarm.activeWorkers = stateInfo.activeWorkers;
+  if (!isLive) {
+    for (const m of swarm.members || []) {
+      if (!m.killed && m.state === 'working') {
+        m.state = 'finished';
+        m.phase = 'FINISHED';
+      }
+    }
+  }
   return {
     source: found.source,
     swarm,
     latestActivityMs,
-    isRecentlyActive,
+    isLive,
+    isRecentlyActive: isLive,
     summary: {
       totalWorkers: swarm.totalWorkers,
-      activeWorkers: swarm.activeWorkers,
+      activeWorkers: stateInfo.activeWorkers,
+      workingWorkers: stateInfo.workingWorkers,
       title: swarm.title || '',
       boardCount: swarm.boardCount,
-      isRecentlyActive,
+      isLive,
+      isRecentlyActive: isLive,
     },
   };
 }
 
 // Short-lived caches
-let convServiceCache = { map: new Map(), fetchedAt: 0, online: false };
+let convServiceCache = { map: new Map(), fetchedAt: 0, online: false, lastError: '' };
 let sqliteCache = { data: null, fetchedAt: 0, mtimeMs: 0, walSize: 0 };
-const tailInspectCache = new Map(); // path -> { mtimeMs, grillCount, data }
+const tailInspectCache = new Map(); // path -> { mtimeMs, grillSig, data }
 const pendingCreatedConvs = new Map(); // convId -> { id, title, model, projectId, projectName, workspacePath, promptText, createdAt, expiresAt }
+const desktopRuntimeState = new Map(); // convId -> { wasActive, finishedAtMs }
+
+function recordDesktopActiveTransition(convId, isActive, now = Date.now()) {
+  if (!convId) return 0;
+  const prev = desktopRuntimeState.get(convId);
+  if (prev && prev.wasActive && !isActive) {
+    prev.wasActive = false;
+    prev.finishedAtMs = now;
+    return now;
+  }
+  if (!prev) {
+    desktopRuntimeState.set(convId, { wasActive: Boolean(isActive), finishedAtMs: 0 });
+    if (desktopRuntimeState.size > 500) {
+      const oldestKey = desktopRuntimeState.keys().next().value;
+      if (oldestKey) desktopRuntimeState.delete(oldestKey);
+    }
+    return 0;
+  }
+  prev.wasActive = Boolean(isActive);
+  return prev.finishedAtMs || 0;
+}
 
 function prunePendingCreatedConvs() {
   const now = Date.now();
@@ -275,7 +374,7 @@ function cleanGenericToolOutput(raw = '') {
 }
 
 function inspectTranscriptTail(transcriptPath, grillCardsMap = null) {
-  const empty = { lastStatus: 'DONE', model: '', hasPendingQuestion: false };
+  const empty = { lastStatus: 'DONE', model: '', hasPendingQuestion: false, lastResponseMs: 0, hasAssistantReply: false };
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return empty;
   let mtimeMs = 0;
   try {
@@ -302,11 +401,18 @@ function inspectTranscriptTail(transcriptPath, grillCardsMap = null) {
 
   let lastStatus = 'DONE';
   let model = '';
+  let lastResponseMs = 0;
+  let hasAssistantReply = false;
   for (let i = steps.length - 1; i >= 0; i--) {
     const obj = steps[i];
     if (lastStatus === 'DONE' && obj.status) lastStatus = obj.status;
     if (!model && obj.model) model = obj.model;
-    if (model && lastStatus !== 'DONE') break;
+    if (!lastResponseMs && obj.type === 'PLANNER_RESPONSE') {
+      hasAssistantReply = true;
+      const ts = parseValidMs(obj.completed_at || obj.created_at || '');
+      lastResponseMs = ts || mtimeMs;
+    }
+    if (model && lastStatus !== 'DONE' && lastResponseMs) break;
   }
 
   // Determine whether the latest turn ends with an unanswered ask_question / grill_ask
@@ -350,7 +456,7 @@ function inspectTranscriptTail(transcriptPath, grillCardsMap = null) {
     }
   }
 
-  const data = { lastStatus, model, hasPendingQuestion };
+  const data = { lastStatus, model, hasPendingQuestion, lastResponseMs, hasAssistantReply };
   tailInspectCache.set(transcriptPath, { mtimeMs, grillSig, data });
   if (tailInspectCache.size > 400) {
     const firstKey = tailInspectCache.keys().next().value;
@@ -361,7 +467,7 @@ function inspectTranscriptTail(transcriptPath, grillCardsMap = null) {
 
 export function peekBrainTranscriptMeta(convId) {
   const resolved = resolveBrainDir(convId);
-  if (!resolved) return { lastStatus: 'DONE', model: '', hasPendingQuestion: false };
+  if (!resolved) return { lastStatus: 'DONE', model: '', hasPendingQuestion: false, lastResponseMs: 0, hasAssistantReply: false };
   const tp = path.join(resolved.dir, '.system_generated', 'logs', 'transcript.jsonl');
   return inspectTranscriptTail(tp);
 }
@@ -760,22 +866,27 @@ export function getSwarmInfo(convDir) {
   const boardPath = path.join(swarmDir, 'board.jsonl');
 
   const membersMap = membersDoc?.members || {};
-  const members = Object.entries(membersMap).map(([name, m]) => ({
-    name,
-    conversationId: m.conversation_id || '',
-    role: m.role || 'worker',
-    phase: m.phase || m.desired_state || 'UNKNOWN',
-    desiredState: m.desired_state || '',
-    model: m.applied_model || m.model || m.desired_model || '',
-    workspaceMode: m.workspace_mode || 'inherit',
-    killed: Boolean(m.killed),
-    task: plan?.tasks?.[name] || '',
-  }));
+  const members = Object.entries(membersMap).map(([name, m]) => {
+    const rec = {
+      name,
+      conversationId: m.conversation_id || '',
+      role: m.role || 'worker',
+      phase: m.phase || m.desired_state || 'UNKNOWN',
+      desiredState: m.desired_state || '',
+      model: m.applied_model || m.model || m.desired_model || '',
+      workspaceMode: m.workspace_mode || 'inherit',
+      killed: Boolean(m.killed),
+      task: plan?.tasks?.[name] || '',
+    };
+    rec.state = normalizeSwarmMemberState(rec);
+    rec.isUtility = isUtilitySwarmMember(rec);
+    return rec;
+  });
 
   const rank = (m) => {
     if (m.role === 'coordinator') return 0;
-    if (m.phase === 'RUNNING' || m.phase === 'WORKING') return 1;
-    if (m.phase === 'WAITING' || m.phase === 'IDLE') return 2;
+    if (m.state === 'working') return 1;
+    if (m.state === 'waiting') return 2;
     return 3;
   };
   members.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
@@ -804,7 +915,7 @@ export function getSwarmInfo(convDir) {
     if (fs.existsSync(boardPath)) boardMtimeMs = fs.statSync(boardPath).mtimeMs;
   } catch {}
 
-  const activeWorkers = members.filter((m) => !m.killed && (m.phase === 'RUNNING' || m.phase === 'WORKING')).length;
+  const activeWorkers = members.filter((m) => !m.killed && !m.isUtility && m.state === 'working').length;
 
   return {
     swarmId: swarmMeta?.swarm_id || path.basename(convDir),
@@ -822,33 +933,213 @@ export function getSwarmInfo(convDir) {
 
 // --- Official Hook Dispatch Bridge (ConversationService) ---
 
-export function registerDesktopBridge({ address, csrfToken, projectId = '', conversationId = '' }) {
+function buildHookCommand(projectDir = DEFAULT_PROJECT_DIR) {
+  const scriptPath = path.join(path.resolve(projectDir || DEFAULT_PROJECT_DIR), 'scripts', 'desktop-hook-register.sh');
+  const escapedScript = scriptPath.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  let cmd = `"${escapedScript}" --silent`;
+  const defaultCfgDir = path.join(os.homedir(), '.config', 'antigravity-lan');
+  if (path.resolve(CONFIG_DIR) !== path.resolve(defaultCfgDir)) {
+    const escapedCfg = path.resolve(CONFIG_DIR).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    cmd = `AGY_LAN_CONFIG_DIR="${escapedCfg}" ${cmd}`;
+  }
+  return { scriptPath, cmd };
+}
+
+export function checkDesktopHookStatus(projectDir = DEFAULT_PROJECT_DIR) {
+  const { scriptPath, cmd } = buildHookCommand(projectDir);
+  const scriptExists = fs.existsSync(scriptPath);
+  const hooks = readJsonSafe(HOOKS_JSON_PATH, null);
+  const entry = hooks && typeof hooks === 'object' ? hooks['antigravity-lan-bridge'] : null;
+  if (!entry || typeof entry !== 'object') {
+    return {
+      hookInstalled: false,
+      hookUpToDate: false,
+      hooksPath: HOOKS_JSON_PATH,
+      scriptPath,
+      scriptExists,
+      missingEvents: ['SessionStart', 'PreInvocation', 'Stop'],
+    };
+  }
+  const hasEventCmd = (eventName) => {
+    const arr = entry[eventName];
+    if (!Array.isArray(arr) || arr.length === 0) return false;
+    return arr.some((h) => typeof h?.command === 'string' && h.command.includes('desktop-hook-register.sh'));
+  };
+  const missingEvents = ['SessionStart', 'PreInvocation', 'Stop'].filter((ev) => !hasEventCmd(ev));
+  const pathMatches = ['SessionStart', 'PreInvocation', 'Stop'].every((ev) => {
+    const arr = entry[ev];
+    return Array.isArray(arr) && arr.some((h) => typeof h?.command === 'string' && h.command.includes(scriptPath));
+  });
+  return {
+    hookInstalled: entry.enabled !== false && (hasEventCmd('PreInvocation') || hasEventCmd('Stop') || hasEventCmd('SessionStart')),
+    hookUpToDate: entry.enabled !== false && scriptExists && missingEvents.length === 0 && pathMatches,
+    hooksPath: HOOKS_JSON_PATH,
+    scriptPath,
+    scriptExists,
+    expectedCommand: cmd,
+    missingEvents,
+  };
+}
+
+export function repairDesktopHook(projectDir = DEFAULT_PROJECT_DIR) {
+  const { scriptPath, cmd } = buildHookCommand(projectDir);
+  if (!fs.existsSync(scriptPath)) {
+    throw new Error(`未找到桌面桥接脚本: ${scriptPath}`);
+  }
+  try { fs.chmodSync(scriptPath, 0o755); } catch {}
+  fs.mkdirSync(path.dirname(HOOKS_JSON_PATH), { recursive: true });
+  const existing = readJsonSafe(HOOKS_JSON_PATH, {});
+  const hooks = existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...existing } : {};
+  hooks['antigravity-lan-bridge'] = {
+    SessionStart: [{ type: 'command', command: cmd, timeout: 3 }],
+    PreInvocation: [{ type: 'command', command: cmd, timeout: 3 }],
+    Stop: [{ type: 'command', command: cmd, timeout: 3 }],
+  };
+  const tmp = `${HOOKS_JSON_PATH}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(hooks, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, HOOKS_JSON_PATH);
+  return {
+    ok: true,
+    ...checkDesktopHookStatus(projectDir),
+  };
+}
+
+function isDesktopRecentlyActive(windowMs = 15 * 60 * 1000) {
+  const now = Date.now();
+  for (const fp of [SUMMARIES_DB_PATH, `${SUMMARIES_DB_PATH}-wal`]) {
+    try {
+      const st = fs.statSync(fp);
+      if (now - st.mtimeMs < windowMs) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function writeBridgeDataAtomic(data, bridgeFile = BRIDGE_FILE) {
+  fs.mkdirSync(path.dirname(bridgeFile), { recursive: true, mode: 0o700 });
+  const tmp = `${bridgeFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, bridgeFile);
+}
+
+export async function registerDesktopBridge(
+  { address, csrfToken, projectId = '', conversationId = '', appDataDir = '', lsVersion = '' } = {},
+  { verify = true, probeFn = null, bridgeFile = BRIDGE_FILE } = {},
+) {
   if (!address || !csrfToken) {
     throw new Error('缺少 address 或 csrfToken');
   }
-  if (!/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(String(address).trim())) {
+  const cleanAddr = String(address).trim();
+  const cleanToken = String(csrfToken).trim();
+  if (!/^(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(cleanAddr)) {
     throw new Error('桥接地址仅允许本机回环地址');
   }
-  if (String(projectId || '').trim() === 'default-cli-project') {
+  const cleanProjectId = String(projectId || '').trim();
+  const cleanAppDataDir = String(appDataDir || '').trim();
+  const cleanLsVersion = String(lsVersion || '').trim();
+  if (
+    cleanProjectId === 'default-cli-project'
+    || /[/\\]antigravity-cli\/?$/i.test(cleanAppDataDir)
+    || /^cli-/i.test(cleanLsVersion)
+  ) {
     return { ok: true, skipped: true, reason: 'cli_session_ignored' };
   }
-  const data = {
-    address: String(address).trim(),
-    csrfToken: String(csrfToken).trim(),
-    projectId: String(projectId || '').trim(),
+
+  const nowIso = new Date().toISOString();
+  const candidate = {
+    address: cleanAddr,
+    csrfToken: cleanToken,
+    projectId: cleanProjectId,
     conversationId: String(conversationId || '').trim(),
-    registeredAt: new Date().toISOString(),
+    registeredAt: nowIso,
   };
-  fs.mkdirSync(path.dirname(BRIDGE_FILE), { recursive: true, mode: 0o700 });
-  const tmp = `${BRIDGE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, BRIDGE_FILE);
+
+  const probe = typeof probeFn === 'function'
+    ? probeFn
+    : (b) => callConversationService(b, 'ListConversations', { pageSize: 1 }, 2000);
+
+  if (verify) {
+    try {
+      await probe(candidate);
+      const saved = { ...candidate, verified: true, verifiedAt: nowIso, lastError: '' };
+      writeBridgeDataAtomic(saved, bridgeFile);
+      convServiceCache.fetchedAt = 0;
+      return { ok: true, verified: true, online: true, registeredAt: nowIso };
+    } catch (incomingErr) {
+      const existing = readBridgeData(bridgeFile);
+      if (existing && existing.address && existing.csrfToken && (existing.address !== cleanAddr || existing.csrfToken !== cleanToken)) {
+        try {
+          await probe(existing);
+          // Existing bridge is healthy; NEVER poison it with an unreachable/stale hook payload!
+          return {
+            ok: true,
+            verified: false,
+            online: true,
+            keptExisting: true,
+            rejectedStale: true,
+            reason: 'incoming_unreachable_kept_live',
+            registeredAt: existing.registeredAt || nowIso,
+            incomingError: incomingErr?.message || String(incomingErr),
+          };
+        } catch {}
+        // Even if existing bridge had a transient hiccup, never overwrite a previously verified bridge with an unreachable candidate
+        if (existing.verified) {
+          const preserved = {
+            ...existing,
+            lastRejectedAttempt: {
+              address: cleanAddr,
+              projectId: cleanProjectId,
+              conversationId: candidate.conversationId,
+              error: incomingErr?.message || 'fetch failed',
+              at: nowIso,
+            },
+          };
+          writeBridgeDataAtomic(preserved, bridgeFile);
+          return {
+            ok: true,
+            verified: false,
+            online: false,
+            keptExisting: true,
+            rejectedStale: true,
+            reason: 'incoming_unreachable_preserved_verified',
+            error: incomingErr?.message || 'fetch failed',
+            registeredAt: existing.registeredAt || nowIso,
+          };
+        }
+      }
+      // Record unverified attempt + structured error so diagnostics can pinpoint stale inherited env
+      const diagData = {
+        ...candidate,
+        verified: false,
+        lastError: incomingErr?.message || 'fetch failed',
+        lastRejectedAttempt: {
+          address: cleanAddr,
+          projectId: cleanProjectId,
+          conversationId: candidate.conversationId,
+          error: incomingErr?.message || 'fetch failed',
+          at: nowIso,
+        },
+      };
+      writeBridgeDataAtomic(diagData, bridgeFile);
+      convServiceCache.fetchedAt = 0;
+      return {
+        ok: true,
+        verified: false,
+        online: false,
+        reason: 'incoming_unreachable',
+        error: diagData.lastError,
+        registeredAt: nowIso,
+      };
+    }
+  }
+
+  writeBridgeDataAtomic({ ...candidate, verified: true, verifiedAt: nowIso }, bridgeFile);
   convServiceCache.fetchedAt = 0;
-  return { ok: true, registeredAt: data.registeredAt };
+  return { ok: true, verified: true, registeredAt: nowIso };
 }
 
-function readBridgeData() {
-  return readJsonSafe(BRIDGE_FILE, null);
+function readBridgeData(bridgeFile = BRIDGE_FILE) {
+  return readJsonSafe(bridgeFile, null);
 }
 
 export function getDesktopBridgePort() {
@@ -859,21 +1150,43 @@ export function getDesktopBridgePort() {
 }
 
 async function callConversationService(bridge, method, body, timeoutMs = 3000) {
-  const res = await fetch(`http://${bridge.address}/product.v1.ConversationService/${method}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Connect-Protocol-Version': '1',
-      'x-antigravity-csrf-token': bridge.csrfToken,
-    },
-    body: JSON.stringify(body || {}),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error(`ConversationService HTTP ${res.status}: ${txt.slice(0, 160)}`);
+  const rawAddr = String(bridge?.address || '').trim();
+  const candidates = [];
+  if (/^localhost:(\d+)$/i.test(rawAddr)) {
+    const port = rawAddr.split(':')[1];
+    // Prefer explicit IPv4 loopback first on macOS to avoid slow/failing ::1 probes
+    candidates.push(`127.0.0.1:${port}`, rawAddr);
+  } else if (rawAddr) {
+    candidates.push(rawAddr);
   }
-  return res.json();
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const addr = candidates[i];
+    try {
+      const res = await fetch(`http://${addr}/product.v1.ConversationService/${method}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': bridge.csrfToken,
+        },
+        body: JSON.stringify(body || {}),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(`ConversationService HTTP ${res.status}: ${txt.slice(0, 160)}`);
+      }
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      // Only fall back from localhost -> 127.0.0.1 on network/connect errors, not HTTP 4xx/5xx
+      if (/^ConversationService HTTP /.test(String(err?.message || ''))) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr || new Error('ConversationService 连接失败');
 }
 
 async function fetchConversationServiceMetaMap(force = false) {
@@ -1144,30 +1457,43 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
     if (d.hasSwarm) {
       const membersDoc = d.swarmMembersDoc || readJsonSafe(path.join(d.dirPath, '.system_generated', 'swarm', 'members.json'), {});
       const planDoc = readJsonSafe(path.join(d.dirPath, '.system_generated', 'swarm', 'plan.json'), null);
-      const mList = Object.values(membersDoc?.members || {});
-      const activeWorkers = mList.filter((m) => !m.killed && (m.phase === 'RUNNING' || m.phase === 'WORKING')).length;
+      const membersList = Object.entries(membersDoc?.members || {}).map(([name, m]) => ({
+        name,
+        role: m?.role || 'worker',
+        phase: m?.phase || m?.desired_state || 'UNKNOWN',
+        desiredState: m?.desired_state || '',
+        killed: Boolean(m?.killed),
+      }));
       const workerLatestMs = Math.max(d.swarmActivityMs || 0, d.mtimeMs || 0);
       const swarmTitle = membersDoc?.title || planDoc?.goal?.title || '';
-      const swarmIsLive = (metaCache.online && meta?.runState === 'RUN_STATE_RUNNING')
-        || sqlRec?.status === 'CASCADE_RUN_STATUS_RUNNING'
-        || Boolean(sqlRec?.notFullyIdle)
-        || (activeWorkers > 0 && (now - workerLatestMs) < 5 * 60 * 1000);
+      const parentTrulyRunning = (metaCache.online && meta?.runState === 'RUN_STATE_RUNNING')
+        || sqlRec?.status === 'CASCADE_RUN_STATUS_RUNNING';
+      const swState = classifySwarmState({ members: membersList }, {
+        now,
+        parentRunning: parentTrulyRunning,
+        latestActivityMs: workerLatestMs,
+      });
       swarmSummary = {
-        totalWorkers: mList.length,
-        activeWorkers: swarmIsLive ? Math.max(activeWorkers, 1) : 0,
+        totalWorkers: membersList.length,
+        activeWorkers: swState.activeWorkers,
+        workingWorkers: swState.workingWorkers,
         title: swarmTitle,
-        isLive: swarmIsLive,
+        isLive: swState.isLive,
         source: d.sourceKind,
       };
       if (!title && swarmSummary.title) title = swarmSummary.title;
     }
 
     let hasPendingQuestion = false;
+    let tailLastResponseMs = 0;
+    let hasAssistantReply = false;
     if (d.hasTranscript) {
       const tailMeta = inspectTranscriptTail(d.transcriptPath, grillCardsMap);
       if (tailMeta.model) model = tailMeta.model;
       if (tailMeta.lastStatus) lastStatus = tailMeta.lastStatus;
       hasPendingQuestion = Boolean(tailMeta.hasPendingQuestion);
+      tailLastResponseMs = Number(tailMeta.lastResponseMs || 0);
+      hasAssistantReply = Boolean(tailMeta.hasAssistantReply);
 
       if (!title || !model) {
         const head = readFirstLines(d.transcriptPath, 24576);
@@ -1240,7 +1566,17 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
 
     const subagentCount = (sqlIdx.childrenByParent.get(d.id) || []).length;
     const linkedLanSessionId = d.linkedLanId || getLinkedLanSession(d.id);
-    const lastActivityIso = new Date(d.mtimeMs).toISOString();
+    const lastActivityMs = Number(d.mtimeMs || 0);
+    const lastActivityIso = new Date(lastActivityMs).toISOString();
+    const runtimeFinishedMs = recordDesktopActiveTransition(d.id, isActive, now);
+    const inferredFinishedMs = isActive
+      ? runtimeFinishedMs
+      : Math.max(
+        runtimeFinishedMs,
+        tailLastResponseMs,
+        (hasAssistantReply || (!d.hasTranscript && (sqlRec?.stepCount || 0) > 0)) ? lastActivityMs : 0,
+      );
+    const lastFinishedAt = inferredFinishedMs > 0 ? new Date(Math.min(inferredFinishedMs, now + 60_000)).toISOString() : '';
 
     conversations.push({
       id: d.id,
@@ -1257,9 +1593,13 @@ export async function listDesktopConversations(limit = 160, { includeArchived = 
       createdAt,
       updatedAt: lastActivityIso,
       lastActivityAt: lastActivityIso,
+      lastActivityMs,
+      lastFinishedAt,
+      completedAt: lastFinishedAt,
       lastUserInputTime,
       isActive,
       hasPendingQuestion,
+      pendingPermissionCount: 0,
       attentionState,
       runState: isActive ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
       pinned,
@@ -1381,9 +1721,14 @@ export async function getDesktopConversation(convId) {
       stepCount: seedItems.length,
       createdAt,
       updatedAt,
+      lastActivityAt: updatedAt,
+      lastActivityMs: parseValidMs(updatedAt) || Date.now(),
+      lastFinishedAt: '',
+      completedAt: '',
       lastUserInputTime: createdAt,
       isActive,
       hasPendingQuestion: false,
+      pendingPermissionCount: 0,
       attentionState: isActive ? 'running' : 'idle',
       pinned: Boolean(meta?.pinned),
       starred: Boolean(meta?.starred),
@@ -1439,7 +1784,7 @@ export async function getDesktopConversation(convId) {
     });
   }
 
-  // Determine whether this Swarm is truly live right now (not stale historical RUNNING flags)
+  // Determine whether this Swarm is truly live right now (only non-monitor/non-narrator working workers or genuinely active parent)
   if (swarm) {
     let latestSwarmMs = swarm.boardMtimeMs || 0;
     const swDir = path.join(convDir, '.system_generated', 'swarm');
@@ -1450,7 +1795,7 @@ export async function getDesktopConversation(convId) {
       } catch {}
     }
     for (const m of swarm.members || []) {
-      if (m.killed || !m.conversationId || m.conversationId === convId) continue;
+      if (m.killed || isUtilitySwarmMember(m) || !m.conversationId || m.conversationId === convId) continue;
       const wb = resolveBrainDir(m.conversationId);
       if (!wb) continue;
       try {
@@ -1458,14 +1803,18 @@ export async function getDesktopConversation(convId) {
         if (wm > latestSwarmMs) latestSwarmMs = wm;
       } catch {}
     }
-    const swarmIsLive = Boolean(isActive)
-      || Boolean(sqlRec?.notFullyIdle)
-      || (swarm.activeWorkers > 0 && (Date.now() - latestSwarmMs) < 5 * 60 * 1000);
-    swarm.isLive = swarmIsLive;
-    if (!swarmIsLive) {
-      swarm.activeWorkers = 0;
+    const swState = classifySwarmState(swarm, {
+      now: Date.now(),
+      parentRunning: Boolean(isActive),
+      latestActivityMs: latestSwarmMs,
+    });
+    swarm.isLive = swState.isLive;
+    swarm.activeWorkers = swState.activeWorkers;
+    swarm.workingWorkers = swState.workingWorkers;
+    if (!swState.isLive) {
       for (const m of swarm.members || []) {
-        if (!m.killed && (m.phase === 'RUNNING' || m.phase === 'WORKING')) {
+        if (!m.killed && m.state === 'working') {
+          m.state = 'finished';
           m.phase = 'FINISHED';
         }
       }
@@ -1478,7 +1827,7 @@ export async function getDesktopConversation(convId) {
       if (!m.conversationId || m.conversationId === convId) continue;
       if (!resolveBrainDir(m.conversationId)) continue;
       const existing = discoveredSubagents.get(m.conversationId);
-      const isWorkerLive = Boolean(swarm.isLive) && !m.killed && (m.phase === 'RUNNING' || m.phase === 'WORKING');
+      const isWorkerLive = Boolean(swarm.isLive) && !m.killed && !isUtilitySwarmMember(m) && m.state === 'working';
       discoveredSubagents.set(m.conversationId, {
         id: m.conversationId,
         title: m.name,
@@ -1491,6 +1840,9 @@ export async function getDesktopConversation(convId) {
       });
     }
   }
+
+  let lastAssistantStepMs = 0;
+  const grillCardsMapOnce = loadGrillCardsMap();
 
   if (fs.existsSync(transcriptPath)) {
     const st = fs.statSync(transcriptPath);
@@ -1649,6 +2001,8 @@ export async function getDesktopConversation(convId) {
         }
 
         const replyText = obj.content || obj.response || '';
+        const stepDoneMs = parseValidMs(obj.completed_at || obj.created_at || '') || ts;
+        if (stepDoneMs > lastAssistantStepMs) lastAssistantStepMs = stepDoneMs;
         if (typeof replyText === 'string' && replyText.trim()) {
           items.push({
             id: `d_a_${obj.step_index}`,
@@ -1677,7 +2031,7 @@ export async function getDesktopConversation(convId) {
               break;
             }
           }
-          const grillCardsMap = loadGrillCardsMap();
+          const grillCardsMap = grillCardsMapOnce;
           for (const aq of askQuestionCalls) {
             let finalStatus = qResult?.status || (hasSubsequentTurn ? 'answered' : 'pending');
             let finalAnswers = qResult?.answers || [];
@@ -1756,6 +2110,13 @@ export async function getDesktopConversation(convId) {
     : hasPendingQuestion
       ? 'awaiting_confirm'
       : 'idle';
+  const nowDetail = Date.now();
+  const lastActivityMs = parseValidMs(updatedAt) || nowDetail;
+  const runtimeFinishedMs = recordDesktopActiveTransition(convId, effectiveActive, nowDetail);
+  const finalFinishedMs = effectiveActive
+    ? runtimeFinishedMs
+    : Math.max(runtimeFinishedMs, lastAssistantStepMs);
+  const lastFinishedAt = finalFinishedMs > 0 ? new Date(Math.min(finalFinishedMs, nowDetail + 60_000)).toISOString() : '';
 
   return {
     id: convId,
@@ -1768,9 +2129,14 @@ export async function getDesktopConversation(convId) {
     stepCount: sqlRec?.stepCount || items.length,
     createdAt: meta?.createTime || sqlRec?.lastUserInputTime || updatedAt,
     updatedAt,
+    lastActivityAt: updatedAt,
+    lastActivityMs,
+    lastFinishedAt,
+    completedAt: lastFinishedAt,
     lastUserInputTime: sqlRec?.lastUserInputTime || updatedAt,
     isActive: effectiveActive,
     hasPendingQuestion,
+    pendingPermissionCount: 0,
     attentionState,
     pinned,
     starred,
@@ -1871,17 +2237,68 @@ export async function buildBtwContextFromDesktop(convId, linkedSession = null) {
   };
 }
 
-export async function getDesktopBridgeStatus() {
+export async function getDesktopBridgeStatus({ force = false, projectDir = DEFAULT_PROJECT_DIR } = {}) {
+  const hookInfo = checkDesktopHookStatus(projectDir);
+  const desktopRecentlyActive = isDesktopRecentlyActive();
   const bridge = readBridgeData();
-  if (!bridge) {
-    return { configured: false, online: false, reason: '尚未登记桌面端桥接' };
+  const lastCheckedAt = new Date().toISOString();
+
+  if (force) {
+    convServiceCache.fetchedAt = 0;
   }
-  try {
-    const res = await callConversationService(bridge, 'ListConversations', { pageSize: 15 });
+
+  if (!bridge || !bridge.address || !bridge.csrfToken) {
+    const code = !hookInfo.hookInstalled ? 'hook_missing' : 'not_configured';
+    const diagnosis = !hookInfo.hookInstalled
+      ? '尚未安装官方桌面桥接 Hook（~/.gemini/config/hooks.json 缺少 antigravity-lan-bridge）。'
+      : '官方桌面桥接 Hook 已安装，但尚未收到桌面端 Antigravity 的首次心跳登记。';
+    const fixSteps = !hookInfo.hookInstalled
+      ? [
+        '点击「一键修复桌面 Hook」或执行 agy-lan install-hook 安装官方 Hook',
+        '打开桌面端 Antigravity 并发送任意一句话，Hook 将自动登记本机桥接',
+        '回到此处点击「重测/重连」即可一键同步',
+      ]
+      : [
+        '确保宿主机已打开桌面端 Antigravity',
+        '在桌面端任意会话中发一句话或执行一次操作以触发官方 Hook 自动登记',
+        '点击「重测/重连」刷新状态，或先点击「复制上下文」手动粘贴到桌面端',
+      ];
     return {
+      ok: true,
+      configured: false,
+      online: false,
+      code,
+      reason: !hookInfo.hookInstalled ? '尚未安装桌面桥接 Hook' : '尚未登记桌面端桥接',
+      diagnosis,
+      fixSteps,
+      hookInstalled: hookInfo.hookInstalled,
+      hookUpToDate: hookInfo.hookUpToDate,
+      desktopRecentlyActive,
+      registeredAt: '',
+      address: '',
+      defaultProjectId: '',
+      liveConversations: [],
+      lastCheckedAt,
+    };
+  }
+
+  try {
+    const res = await callConversationService(bridge, 'ListConversations', { pageSize: 15 }, 2500);
+    return {
+      ok: true,
       configured: true,
       online: true,
-      registeredAt: bridge.registeredAt,
+      code: 'online',
+      reason: '桌面端桥接在线',
+      diagnosis: hookInfo.hookUpToDate
+        ? '桌面端 ConversationService 响应正常，可直接一键同步会话。'
+        : '桌面端桥接当前在线；建议顺手修复 Hook 补齐 SessionStart 事件以提升重启自连速度。',
+      fixSteps: [],
+      hookInstalled: hookInfo.hookInstalled,
+      hookUpToDate: hookInfo.hookUpToDate,
+      desktopRecentlyActive: true,
+      registeredAt: bridge.registeredAt || '',
+      address: bridge.address || '',
       defaultProjectId: bridge.projectId || '',
       liveConversations: (res?.conversations || []).map((c) => ({
         id: c.id,
@@ -1889,21 +2306,63 @@ export async function getDesktopBridgeStatus() {
         runState: c.state?.runState || 'RUN_STATE_IDLE',
         updateTime: c.state?.updateTime || '',
       })),
+      lastCheckedAt,
     };
   } catch (err) {
+    const errMsg = String(err?.message || '连接失败');
+    const code = !hookInfo.hookInstalled
+      ? 'hook_missing'
+      : desktopRecentlyActive
+        ? 'stale_bridge_desktop_active'
+        : 'desktop_offline';
+    const diagnosis = code === 'hook_missing'
+      ? `已缓存地址 ${bridge.address} 不可达（${errMsg}），且全局 Hook 未完整安装，桌面端重启后无法自动上报新地址。`
+      : code === 'stale_bridge_desktop_active'
+        ? `检测到桌面端近期活跃，但登记地址 ${bridge.address} 无法连接（${errMsg}）。常见原因：桌面端从旧终端启动继承了失效的 ANTIGRAVITY_LS_ADDRESS 环境变量，或桌面端已重启等待新一次 Hook 触发。`
+        : `登记地址 ${bridge.address} 当前不可达（${errMsg}），宿主机桌面端 Antigravity 可能未运行或已重启。`;
+    const fixSteps = code === 'stale_bridge_desktop_active'
+      ? [
+        '若桌面端未完整安装最新 Hook，先点击「一键修复桌面 Hook」补齐 SessionStart',
+        '从 macOS Dock / 访达（而非旧终端）正常重启 Antigravity 桌面端，避免继承旧环境变量',
+        '在桌面端任意会话中发一句话或新建会话触发自动登记后，点击「重测/重连」',
+      ]
+      : [
+        '确认宿主机桌面端 Antigravity 处于运行状态',
+        !hookInfo.hookUpToDate ? '点击「一键修复桌面 Hook」确保官方 Hook 配置完整' : '在桌面端任意会话中发一句话以自动刷新桥接地址',
+        '点击「重测/重连」，或先使用「复制上下文」兜底粘贴到桌面端',
+      ];
     return {
+      ok: true,
       configured: true,
       online: false,
-      registeredAt: bridge.registeredAt,
-      reason: `桌面端未运行或已重启（${err.message}）`,
+      code,
+      reason: code === 'stale_bridge_desktop_active'
+        ? `桌面端桥接地址已失效（${bridge.address}，${errMsg}）`
+        : `桌面端未运行或已重启（${errMsg}）`,
+      diagnosis,
+      fixSteps,
+      hookInstalled: hookInfo.hookInstalled,
+      hookUpToDate: hookInfo.hookUpToDate,
+      desktopRecentlyActive,
+      registeredAt: bridge.registeredAt || '',
+      address: bridge.address || '',
+      defaultProjectId: bridge.projectId || '',
+      lastRejectedAttempt: bridge.lastRejectedAttempt || null,
+      liveConversations: [],
+      lastCheckedAt,
     };
   }
+}
+
+export async function reconnectDesktopBridge(opts = {}) {
+  convServiceCache.fetchedAt = 0;
+  return getDesktopBridgeStatus({ ...opts, force: true });
 }
 
 function mapModelToDispatchTier(model = 'pro') {
   const raw = String(model || 'pro').trim();
   if (raw === 'flash_lite') return 'flash_lite';
-  if (/hydrogen|flash/i.test(raw)) return 'flash';
+  if (/helium|hydrogen|flash/i.test(raw)) return 'flash';
   return 'pro';
 }
 
@@ -1918,8 +2377,16 @@ export async function dispatchToDesktop({
   fromConversationId = '',
 }) {
   const bridge = readBridgeData();
-  if (!bridge) {
-    return { ok: false, online: false, error: '桌面端派单桥接尚未登记，请改用内网 agy 会话。' };
+  if (!bridge || !bridge.address || !bridge.csrfToken) {
+    const diag = await getDesktopBridgeStatus({ force: true }).catch(() => null);
+    return {
+      ok: false,
+      online: false,
+      code: diag?.code || 'not_configured',
+      error: '桌面端派单桥接尚未登记，请改用内网 agy 会话或先唤醒桌面桥接。',
+      diagnosis: diag?.diagnosis || '',
+      fixSteps: diag?.fixSteps || [],
+    };
   }
   let text = String(prompt || '').trim();
   if (!text && (!Array.isArray(attachments) || attachments.length === 0)) {
@@ -1947,7 +2414,7 @@ export async function dispatchToDesktop({
   // Append uploaded attachment paths so Desktop Agent can inspect images/files directly
   if (Array.isArray(attachments) && attachments.length > 0) {
     const attLines = attachments
-      .map((a) => a?.savedPath || a?.absPath || a?.path || '')
+      .map((a) => resolveAttachmentUploadPath(a) || a?.savedPath || a?.absPath || a?.path || '')
       .filter(Boolean)
       .map((p) => `- ${p}`);
     if (attLines.length > 0) {
@@ -1969,14 +2436,22 @@ export async function dispatchToDesktop({
     text = `[目标工作目录: ${effectiveCwd}]\n\n${text}`;
   }
 
-  const rawModel = String(model || 'pro').trim();
-  const tierFallback = mapModelToDispatchTier(rawModel);
+  const normalizedModel = normalizeModelSlugAlias(String(model || 'pro').trim());
+  const parsedModel = parseCompositeModelId(normalizedModel);
+  const baseModel = parsedModel.baseModelId || normalizedModel;
+  const effectiveEffort = String(thoughtLevel || parsedModel.thoughtLevel || '').trim().toLowerCase();
+  const tierFallback = mapModelToDispatchTier(baseModel);
   const candidateModels = [];
-  if (rawModel) {
-    if (thoughtLevel && !/orchestrator/i.test(rawModel) && !['pro', 'flash', 'flash_lite'].includes(rawModel) && !/-(low|medium|high|xhigh)$/i.test(rawModel)) {
-      candidateModels.push(`${rawModel}-${thoughtLevel}`);
+  if (baseModel) {
+    if (
+      effectiveEffort
+      && !/orchestrator/i.test(baseModel)
+      && !['pro', 'flash', 'flash_lite'].includes(baseModel)
+      && !EFFORT_SUFFIX_RE.test(baseModel)
+    ) {
+      candidateModels.push(`${baseModel}-${effectiveEffort}`);
     }
-    candidateModels.push(rawModel);
+    if (!candidateModels.includes(baseModel)) candidateModels.push(baseModel);
   }
   if (!candidateModels.includes(tierFallback)) candidateModels.push(tierFallback);
 
@@ -2006,7 +2481,15 @@ export async function dispatchToDesktop({
   }
 
   if (lastErr || !res) {
-    return { ok: false, online: false, error: `桌面端当前离线或令牌已刷新：${lastErr?.message || '创建失败'}` };
+    const diag = await getDesktopBridgeStatus({ force: true }).catch(() => null);
+    return {
+      ok: false,
+      online: false,
+      code: diag?.code || 'desktop_offline',
+      error: `桌面端当前离线或令牌已刷新：${lastErr?.message || '创建失败'}`,
+      diagnosis: diag?.diagnosis || '',
+      fixSteps: diag?.fixSteps || [],
+    };
   }
 
   convServiceCache.fetchedAt = 0;
@@ -2060,12 +2543,15 @@ export async function updateDesktopConversation(convId, annotations, opts = {}) 
   return { ok: true, syncedToDesktop, annotations: localSaved };
 }
 
-export function createDesktopWatcher(onChange, { hasClients = null, maxWatched = 32 } = {}) {
-  const watchedIds = new Map();
+export function createDesktopWatcher(
+  onChange,
+  { hasClients = null, maxWatched = 32, pollIntervalMs = 3000, debounceMs = 120, resolveDirFn = resolveBrainDir } = {},
+) {
+  const watchedIds = new Map(); // convId -> { sig, watchedAt, watchers: Map<dirPath, FSWatcher>, debounceTimer }
   let timer = null;
 
   function computeSig(convId) {
-    const resolved = resolveBrainDir(convId);
+    const resolved = resolveDirFn(convId);
     const dir = resolved ? resolved.dir : path.join(BRAIN_DIR, convId);
     const tp = path.join(dir, '.system_generated', 'logs', 'transcript.jsonl');
     const bp = path.join(dir, '.system_generated', 'swarm', 'board.jsonl');
@@ -2082,6 +2568,76 @@ export function createDesktopWatcher(onChange, { hasClients = null, maxWatched =
     return sig;
   }
 
+  function closeWatchEntry(info) {
+    if (!info) return;
+    if (info.debounceTimer) {
+      clearTimeout(info.debounceTimer);
+      info.debounceTimer = null;
+    }
+    if (info.watchers) {
+      for (const w of info.watchers.values()) {
+        try { w.close(); } catch {}
+      }
+      info.watchers.clear();
+    }
+  }
+
+  function scheduleCheck(convId) {
+    const info = watchedIds.get(convId);
+    if (!info) return;
+    if (typeof hasClients === 'function' && !hasClients()) return;
+    if (info.debounceTimer) return;
+    info.debounceTimer = setTimeout(() => {
+      info.debounceTimer = null;
+      const cur = watchedIds.get(convId);
+      if (!cur) return;
+      if (typeof hasClients === 'function' && !hasClients()) return;
+      ensureFsWatchers(convId, cur);
+      const nextSig = computeSig(convId);
+      if (nextSig !== cur.sig) {
+        cur.sig = nextSig;
+        onChange({ convId });
+      }
+    }, debounceMs);
+  }
+
+  function ensureFsWatchers(convId, info) {
+    const resolved = resolveDirFn(convId);
+    const baseDir = resolved ? resolved.dir : path.join(BRAIN_DIR, convId);
+    const desiredDirs = [
+      path.join(baseDir, '.system_generated', 'logs'),
+      path.join(baseDir, '.system_generated', 'swarm'),
+      baseDir,
+    ].filter((d) => {
+      try { return fs.existsSync(d) && fs.statSync(d).isDirectory(); } catch { return false; }
+    });
+
+    // Close watchers for directories that disappeared
+    for (const [dirPath, w] of info.watchers.entries()) {
+      if (!desiredDirs.includes(dirPath)) {
+        try { w.close(); } catch {}
+        info.watchers.delete(dirPath);
+      }
+    }
+
+    // Attach fs.watch on newly materialized directories
+    for (const dirPath of desiredDirs) {
+      if (info.watchers.has(dirPath)) continue;
+      try {
+        const watcher = fs.watch(dirPath, { persistent: false }, () => {
+          scheduleCheck(convId);
+        });
+        watcher.on('error', () => {
+          try { watcher.close(); } catch {}
+          info.watchers.delete(dirPath);
+        });
+        info.watchers.set(dirPath, watcher);
+      } catch {
+        // Fallback safety poll still covers this directory
+      }
+    }
+  }
+
   function watch(convId) {
     if (!UUID_RE.test(String(convId || ''))) return;
     if (watchedIds.has(convId)) {
@@ -2089,19 +2645,36 @@ export function createDesktopWatcher(onChange, { hasClients = null, maxWatched =
       existing.watchedAt = Date.now();
       watchedIds.delete(convId);
       watchedIds.set(convId, existing);
+      ensureFsWatchers(convId, existing);
     } else {
       while (watchedIds.size >= maxWatched) {
         const oldestKey = watchedIds.keys().next().value;
         if (oldestKey === undefined) break;
+        closeWatchEntry(watchedIds.get(oldestKey));
         watchedIds.delete(oldestKey);
       }
-      watchedIds.set(convId, { sig: computeSig(convId), watchedAt: Date.now() });
+      const entry = {
+        sig: computeSig(convId),
+        watchedAt: Date.now(),
+        watchers: new Map(),
+        debounceTimer: null,
+      };
+      watchedIds.set(convId, entry);
+      ensureFsWatchers(convId, entry);
     }
     ensureLoop();
   }
 
   function unwatch(convId) {
-    watchedIds.delete(convId);
+    const info = watchedIds.get(convId);
+    if (info) {
+      closeWatchEntry(info);
+      watchedIds.delete(convId);
+    }
+    if (watchedIds.size === 0 && timer) {
+      clearInterval(timer);
+      timer = null;
+    }
   }
 
   function stop() {
@@ -2109,6 +2682,10 @@ export function createDesktopWatcher(onChange, { hasClients = null, maxWatched =
       clearInterval(timer);
       timer = null;
     }
+    for (const info of watchedIds.values()) {
+      closeWatchEntry(info);
+    }
+    watchedIds.clear();
   }
 
   function ensureLoop() {
@@ -2118,11 +2695,13 @@ export function createDesktopWatcher(onChange, { hasClients = null, maxWatched =
         return;
       }
       const now = Date.now();
-      for (const [convId, info] of watchedIds.entries()) {
+      for (const [convId, info] of [...watchedIds.entries()]) {
         if (now - info.watchedAt > 30 * 60 * 1000) {
+          closeWatchEntry(info);
           watchedIds.delete(convId);
           continue;
         }
+        ensureFsWatchers(convId, info);
         const nextSig = computeSig(convId);
         if (nextSig !== info.sig) {
           info.sig = nextSig;
@@ -2133,7 +2712,8 @@ export function createDesktopWatcher(onChange, { hasClients = null, maxWatched =
         clearInterval(timer);
         timer = null;
       }
-    }, 1000);
+    }, pollIntervalMs);
+    timer.unref?.();
   }
 
   return {

@@ -1,5 +1,6 @@
 import { renderMarkdown, escapeHtml } from './markdown.js';
 import { ico } from './icons.js';
+import { renderQrSvg } from './qr-svg.js';
 import { sfx } from './sfx.js';
 import {
   SpireUIStack,
@@ -14,11 +15,12 @@ import {
   renderNetworkSettingsSectionHtml,
   bindNetworkSettingsSection,
   syncSidebarNetworkBadge,
+  createImageLightboxController,
 } from './local-link-runtime.js';
 
 const $ = (id) => document.getElementById(id);
 
-const APP_VERSION = '2.14.0';
+const APP_VERSION = '2.15.2';
 let activeNavSeq = 0;
 let desktopListSeq = 0;
 let modalRenderSeq = 0;
@@ -101,33 +103,51 @@ const PALETTES = [
 ];
 
 const DEFAULT_MODEL_THOUGHT_LEVELS = {
-  'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
-  'gemini-4-carbon': ['low', 'medium', 'high'],
-  'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-helium': ['none', 'low', 'medium', 'high', 'xhigh'],
+  'gemini-4-helium': ['none', 'low', 'medium', 'high', 'xhigh'],
+  'gemini-4-neon': ['none', 'low', 'medium', 'high', 'xhigh'],
+  'gemini-4-carbon': ['none', 'low', 'medium', 'high', 'xhigh'],
+  'gemini-4-hydrogen': ['none', 'low', 'medium', 'high', 'xhigh'],
   'gemini-pro-orchestrator-neon': [],
   'gemini-pro-orchestrator': [],
   'gemini-pro-orchestrator-argon': [],
-  'claude-opus-5-5': ['low', 'medium', 'high'],
-  'claude-sonnet-5-5': ['low', 'medium', 'high'],
+  'claude-opus-5-5': ['low', 'medium', 'high', 'max'],
+  'claude-sonnet-5-5': ['low', 'medium', 'high', 'max'],
+  'claude-opus-4-6': ['low', 'medium', 'high', 'max'],
+  'claude-sonnet-4-6': ['low', 'medium', 'high', 'max'],
 };
 
 function parseCompositeModelId(raw = '') {
   const s = String(raw || '').trim().toLowerCase();
   if (!s) return { modelId: '', thoughtLevel: '' };
   if (/^gemini-pro-orchestrator/.test(s)) return { modelId: s, thoughtLevel: '' };
-  const m = s.match(/^(.+)-(low|medium|high|xhigh)$/);
+  const m = s.match(/^(.+)-(none|minimal|low|medium|high|xhigh|max)$/);
   if (m) return { modelId: m[1], thoughtLevel: m[2] };
   return { modelId: s, thoughtLevel: '' };
 }
 
 const THOUGHT_LABELS = {
+  none: 'None',
+  minimal: 'Minimal',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
   xhigh: 'Extra',
+  max: 'Max',
 };
 
+const ALL_THOUGHT_OPTIONS = [
+  { value: 'none', name: 'None' },
+  { value: 'low', name: 'Low' },
+  { value: 'medium', name: 'Medium' },
+  { value: 'high', name: 'High' },
+  { value: 'xhigh', name: 'Extra' },
+  { value: 'max', name: 'Max' },
+];
+
 const KNOWN_MODEL_DISPLAY = {
+  'gemini-helium': 'Gemini Helium',
+  'gemini-4-helium': 'Gemini Helium',
   'gemini-4-neon': 'Gemini 4 Neon',
   'gemini-4-carbon': 'Gemini 4 Carbon',
   'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
@@ -136,6 +156,8 @@ const KNOWN_MODEL_DISPLAY = {
   'gemini-pro-orchestrator-argon': 'Orchestrator (Argon)',
   'claude-opus-5-5': 'Claude Opus 5.5',
   'claude-sonnet-5-5': 'Claude Sonnet 5.5',
+  'claude-opus-4-6': 'Claude Opus 4.6',
+  'claude-sonnet-4-6': 'Claude Sonnet 4.6',
 };
 
 function formatModelDisplay(raw = '', { compact = false } = {}) {
@@ -162,12 +184,249 @@ function formatModelDisplay(raw = '', { compact = false } = {}) {
   return thLabel ? `${baseName} · ${thLabel}` : baseName;
 }
 
+const RECENT_DONE_WINDOW_MS = 30 * 60 * 1000;
+const READ_TS_STORAGE_KEY = 'agylan_conv_read_ts_v1';
+const FINISHED_TS_STORAGE_KEY = 'agylan_conv_finished_ts_v1';
+const CLEARED_DONE_AT_KEY = 'agylan_cleared_done_at_v1';
+
 const ATTENTION_META = {
   awaiting_permission: { label: '待审批', dotCls: 'awaiting_permission', priority: 0 },
   awaiting_confirm: { label: '待确认', dotCls: 'awaiting_confirm', priority: 1 },
   running: { label: '运行中', dotCls: 'running', priority: 2 },
-  idle: { label: '就绪', dotCls: '', priority: 3 },
+  recent_done: { label: '刚完成', dotCls: 'recent_done', priority: 3 },
+  idle: { label: '就绪', dotCls: '', priority: 4 },
 };
+
+function loadTsMapFromStorage(key) {
+  try {
+    const obj = JSON.parse(localStorage.getItem(key) || '{}');
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+  } catch {}
+  return {};
+}
+
+function saveTsMapToStorage(key, mapObj, maxEntries = 360) {
+  try {
+    const entries = Object.entries(mapObj || {}).filter(([, v]) => Number.isFinite(v) && v > 0);
+    if (entries.length > maxEntries) {
+      entries.sort((a, b) => b[1] - a[1]);
+      entries.length = maxEntries;
+    }
+    localStorage.setItem(key, JSON.stringify(Object.fromEntries(entries)));
+  } catch {}
+}
+
+function loadClearedDoneAt() {
+  try {
+    const n = Number(localStorage.getItem(CLEARED_DONE_AT_KEY) || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch { return 0; }
+}
+
+function parseTimestampMs(val) {
+  if (!val) return 0;
+  if (typeof val === 'number') return Number.isFinite(val) && val > 0 ? val : 0;
+  const ms = Date.parse(val);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+function getConvActivityMs(c) {
+  if (!c) return 0;
+  const direct = Number(c.lastActivityMs || 0);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  return parseTimestampMs(c.lastActivityAt || c.updatedAt || c.createdAt);
+}
+
+function getConvFinishedMs(c) {
+  if (!c) return 0;
+  const candidates = [
+    parseTimestampMs(c.lastFinishedAt),
+    parseTimestampMs(c.completedAt),
+    Number(state?.convFinishedTs?.[c.id] || 0),
+    c.linkedLanSessionId ? Number(state?.convFinishedTs?.[c.linkedLanSessionId] || 0) : 0,
+  ];
+  let best = 0;
+  for (const ts of candidates) {
+    if (ts > best) best = ts;
+  }
+  return best;
+}
+
+function isConvRecentlyFinishedUnread(c, now = Date.now()) {
+  if (!c || c.archived) return false;
+  if (getConvAttention(c) !== 'idle') return false;
+  if (isCurrentConv(c)) return false;
+  const finMs = getConvFinishedMs(c);
+  if (!finMs) return false;
+  if (now - finMs > RECENT_DONE_WINDOW_MS || finMs > now + 120_000) return false;
+  const readMs = Math.max(
+    Number(state?.convReadTs?.[c.id] || 0),
+    c.linkedLanSessionId ? Number(state?.convReadTs?.[c.linkedLanSessionId] || 0) : 0,
+    Number(state?.clearedDoneAt || 0),
+  );
+  return finMs > readMs;
+}
+
+function getConvEffectiveTier(c, now = Date.now()) {
+  const att = getConvAttention(c);
+  if (att === 'awaiting_permission') return 0;
+  if (att === 'awaiting_confirm') return 1;
+  if (att === 'running') return 2;
+  if (isConvRecentlyFinishedUnread(c, now)) return 3;
+  return 4;
+}
+
+function recordSessionFinished(convId, tsMs = Date.now()) {
+  if (!convId) return;
+  const ts = Number.isFinite(tsMs) && tsMs > 0 ? tsMs : Date.now();
+  const prev = Number(state.convFinishedTs[convId] || 0);
+  if (ts > prev) {
+    state.convFinishedTs[convId] = ts;
+    saveTsMapToStorage(FINISHED_TS_STORAGE_KEY, state.convFinishedTs, 300);
+  }
+}
+
+function getKnownFinishedMsForId(id) {
+  if (!id) return 0;
+  let best = Number(state?.convFinishedTs?.[id] || 0);
+  const checkObj = (obj) => {
+    if (!obj) return;
+    const t = Math.max(parseTimestampMs(obj.lastFinishedAt), parseTimestampMs(obj.completedAt));
+    if (t > best) best = t;
+  };
+  for (const c of state?.desktopSessions || []) {
+    if (c.id === id || c.linkedLanSessionId === id) checkObj(c);
+  }
+  for (const s of state?.lanSessions || []) {
+    if (s.sessionId === id || s.id === id) checkObj(s);
+  }
+  if (state?.activeDesktop?.id === id) checkObj(state.activeDesktop);
+  if (state?.activeSession?.id === id) checkObj(state.activeSession);
+  if (state?.linkedSession?.id === id) checkObj(state.linkedSession);
+  return best;
+}
+
+function markConvRead(convId, linkedId = '') {
+  const now = Date.now();
+  let changed = false;
+  for (const id of [convId, linkedId]) {
+    if (!id) continue;
+    const fin = getKnownFinishedMsForId(id);
+    const nextRead = Math.max(now, fin + 1);
+    if ((state.convReadTs[id] || 0) < nextRead) {
+      state.convReadTs[id] = nextRead;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveTsMapToStorage(READ_TS_STORAGE_KEY, state.convReadTs, 400);
+  }
+}
+
+function markActiveConvReadIfFocused() {
+  if (!state.authenticated || document.visibilityState !== 'visible') return;
+  let primaryId = '';
+  let linkedId = '';
+  let isIdle = false;
+  if (state.activeKind === 'desktop' && state.activeDesktop) {
+    primaryId = state.activeDesktop.id;
+    linkedId = state.linkedSession?.id || state.activeDesktop.linkedLanSessionId || '';
+    const lsAtt = state.linkedSession ? getConvAttention(state.linkedSession) : 'idle';
+    const dAtt = getConvAttention(state.activeDesktop);
+    isIdle = lsAtt === 'idle' && dAtt === 'idle';
+  } else if (state.activeKind === 'lan' && state.activeSession) {
+    primaryId = state.activeSession.id;
+    isIdle = getConvAttention(state.activeSession) === 'idle';
+  }
+  if (!primaryId || !isIdle) return;
+  const fin = Math.max(getKnownFinishedMsForId(primaryId), linkedId ? getKnownFinishedMsForId(linkedId) : 0);
+  const prevRead = Math.max(
+    Number(state.convReadTs[primaryId] || 0),
+    linkedId ? Number(state.convReadTs[linkedId] || 0) : 0,
+  );
+  if (fin > 0 && fin >= prevRead) {
+    markConvRead(primaryId, linkedId);
+    renderActiveTasksPill();
+    renderSidebar();
+  }
+}
+
+function clearAllRecentDone() {
+  const now = Date.now();
+  const all = buildUnifiedConversations();
+  let maxFinMs = now;
+  for (const c of all) {
+    const finMs = getConvFinishedMs(c);
+    if (finMs > 0) {
+      if (finMs > maxFinMs) maxFinMs = finMs;
+      const nextRead = Math.max(now, finMs + 1);
+      state.convReadTs[c.id] = nextRead;
+      if (c.linkedLanSessionId) state.convReadTs[c.linkedLanSessionId] = nextRead;
+    }
+  }
+  const watermark = Math.max(now, maxFinMs + 1);
+  state.clearedDoneAt = watermark;
+  try { localStorage.setItem(CLEARED_DONE_AT_KEY, String(watermark)); } catch {}
+  saveTsMapToStorage(READ_TS_STORAGE_KEY, state.convReadTs, 400);
+  renderActiveTasksPill();
+  renderSidebar();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    markActiveConvReadIfFocused();
+  }
+});
+window.addEventListener('focus', () => {
+  markActiveConvReadIfFocused();
+});
+// Lightweight 60s expiry sweep when visible so 30-min recent_done badges expire naturally without SSE traffic
+setInterval(() => {
+  if (!state.authenticated || document.visibilityState !== 'visible') return;
+  const hasAnyFinished = Object.keys(state.convFinishedTs || {}).length > 0
+    || (state.desktopSessions || []).some((c) => c.lastFinishedAt || c.completedAt)
+    || (state.lanSessions || []).some((s) => s.lastFinishedAt || s.completedAt);
+  if (hasAnyFinished) {
+    renderActiveTasksPill();
+    renderSidebar();
+  }
+}, 60 * 1000);
+
+function syncRunningTransitions(conversations = []) {
+  const now = Date.now();
+  const nextRunning = new Set();
+  const convMap = new Map();
+  for (const c of conversations) {
+    if (!c || !c.id) continue;
+    convMap.set(c.id, c);
+    const att = getConvAttention(c);
+    if (att === 'running' || att === 'awaiting_permission') {
+      nextRunning.add(c.id);
+    }
+  }
+  // Detect any previously running conversation that settled into idle
+  for (const prevId of state.prevRunningIds) {
+    if (!nextRunning.has(prevId)) {
+      const c = convMap.get(prevId);
+      if (c && getConvAttention(c) === 'idle') {
+        const finTs = Math.max(parseTimestampMs(c.lastFinishedAt || c.completedAt), now);
+        recordSessionFinished(c.id, finTs);
+        if (isCurrentConv(c) && document.visibilityState === 'visible' && document.hasFocus()) {
+          markConvRead(c.id, c.linkedLanSessionId || '');
+        }
+      }
+    }
+  }
+  state.prevRunningIds = nextRunning;
+}
+
+function hasUnsentDraftForConv(c) {
+  if (!c || !c.id || isCurrentConv(c)) return false;
+  try {
+    const key = c._kind === 'lan' ? `agylan_draft_l_${c.id}` : `agylan_draft_d_${c.id}`;
+    return Boolean((localStorage.getItem(key) || '').trim());
+  } catch { return false; }
+}
 
 function getConvAttention(c) {
   if (!c) return 'idle';
@@ -212,7 +471,7 @@ const QUICK_COMMANDS = [
 ];
 
 const SORT_LABELS = {
-  active_pinned_updated: '置顶 + 活跃优先',
+  active_pinned_updated: '智能活跃（推荐）',
   pinned_updated: '置顶 + 最近活动',
   updated: '纯最近活动',
 };
@@ -297,14 +556,24 @@ const state = {
   desktopBridge: null,
   knownConfigOptions: [],
   modelThoughtLevels: { ...DEFAULT_MODEL_THOUGHT_LEVELS },
+  modelMetaById: {},
+  modelsRefreshing: false,
   pendingModelId: '',
   pendingThoughtLevel: '',
+  convReadTs: loadTsMapFromStorage(READ_TS_STORAGE_KEY),
+  convFinishedTs: loadTsMapFromStorage(FINISHED_TS_STORAGE_KEY),
+  clearedDoneAt: loadClearedDoneAt(),
+  prevRunningIds: new Set(),
+  lastSidebarOrder: new Map(),
+  lastProjOrder: new Map(),
+  lastSidebarHtml: '',
   activeKind: null, // 'desktop' | 'lan' | 'draft'
   activeSession: null,
   activeDesktop: null,
   newDraft: null, // { cwd, projectId, projectName, target, reason, reasonLabel, bridgeOnline, manualOverride, matchedProjectId, matchedProjectName }
   incomingHandoff: null, // { id, fromEngine, toEngine, cwd, title, summary, diffSnippet, sourceId, createdAt }
   peerStatus: null, // { configured, online, peer: { id, name, path, localPort, version, activeCount, pendingCount, url } }
+  peersStatus: null, // { ok, peers: [...] }
   peerPollTimer: null,
   linkedSession: null, // In-place continued agy session bound to activeDesktop
   pendingPermissions: [],
@@ -469,6 +738,9 @@ function hydrateStaticIcons() {
   $('chatSearchClose').innerHTML = ico('close', 'ico-xs');
   $('closeRightBtn').innerHTML = ico('close');
   $('modalCloseBtn').innerHTML = ico('close');
+  if ($('lightboxZoomOut')) $('lightboxZoomOut').innerHTML = ico('zoomOut', 'ico-sm');
+  if ($('lightboxZoomReset')) $('lightboxZoomReset').innerHTML = ico('rotateCcw', 'ico-sm');
+  if ($('lightboxZoomIn')) $('lightboxZoomIn').innerHTML = ico('zoomIn', 'ico-sm');
   $('lightboxClose').innerHTML = ico('close');
 }
 
@@ -763,19 +1035,31 @@ function getDraftKey() {
 
 function saveCurrentDraft() {
   try {
-    const val = $('promptInput').value;
-    if (val) localStorage.setItem(getDraftKey(), val);
-    else localStorage.removeItem(getDraftKey());
+    const inp = $('promptInput');
+    if (!inp) return;
+    const val = inp.value;
+    const key = getDraftKey();
+    if (val) localStorage.setItem(key, val);
+    else localStorage.removeItem(key);
   } catch {}
 }
 
 function restoreCurrentDraft() {
   try {
+    const inp = $('promptInput');
+    if (!inp) return;
     const val = localStorage.getItem(getDraftKey()) || '';
-    $('promptInput').value = val;
+    inp.value = val;
     autoResizeTextarea();
   } catch {}
 }
+
+window.addEventListener('beforeunload', () => {
+  saveCurrentDraft();
+});
+window.addEventListener('pagehide', () => {
+  saveCurrentDraft();
+});
 
 // --- Auth ---
 function showLockScreen() {
@@ -836,8 +1120,8 @@ function clearBootUrlParams({ clearConv = false, clearCwd = false, clearHash = f
   } catch {}
 }
 
-function buildPeerUrl({ cwd = '', handoffId = '' } = {}) {
-  const peer = state.peerStatus?.peer || {};
+function buildPeerUrl({ cwd = '', handoffId = '', targetPeer = null } = {}) {
+  const peer = targetPeer || state.peerStatus?.peer || {};
   const peerPath = peer.path || '/codex/';
   const localPort = Number(peer.localPort || 8788);
   const explicitUrl = String(peer.url || '').trim();
@@ -885,53 +1169,85 @@ function openExternalPeerUrl(url) {
 }
 
 function renderPeerSwitchPill() {
-  const el = $('peerSwitchPill');
-  if (!el) return;
-  const st = state.peerStatus;
-  if (!st || (!st.online && !st.configured)) {
-    el.classList.add('hidden');
-    el.innerHTML = '';
+  const bar = $('peerSwitcherBar');
+  if (!bar) return;
+  const list = Array.isArray(state.peersStatus?.peers) ? state.peersStatus.peers : [];
+  const codexPeer = list.find((p) => p.id === 'codex') || (state.peerStatus?.peer ? {
+    ...state.peerStatus.peer,
+    id: 'codex',
+    online: Boolean(state.peerStatus.online),
+    configured: Boolean(state.peerStatus.configured),
+  } : null);
+  const zcodePeer = list.find((p) => p.id === 'zcode') || null;
+  const extraPeers = list.filter((p) => p.id !== 'codex' && p.id !== 'zcode' && (p.online || p.configured));
+  const items = [
+    { id: 'antigravity', shortLabel: 'AGY', name: 'Antigravity', isSelf: true, online: true },
+    ...(codexPeer ? [{ ...codexPeer, shortLabel: 'Codex' }] : []),
+    ...(zcodePeer ? [{ ...zcodePeer, shortLabel: 'ZCode' }] : []),
+    ...extraPeers.map((p) => ({ ...p, shortLabel: p.name || p.id })),
+  ];
+  const hasVisibleOther = items.some((p) => !p.isSelf && (p.online || p.configured));
+  if (!hasVisibleOther) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
     return;
   }
 
-  const peer = st.peer || {};
-  const online = Boolean(st.online);
-  const activeCount = Number(peer.activeCount || 0);
-  const pendingCount = Number(peer.pendingCount || 0);
-  const name = peer.name || 'Codex';
-
-  el.classList.remove('hidden');
-  el.classList.toggle('is-pending', online && pendingCount > 0);
-  el.classList.toggle('is-offline', !online);
-
-  const dotCls = !online ? '' : (pendingCount > 0 ? 'warn' : 'online');
-  let badgeHtml = '';
-  if (!online) {
-    badgeHtml = '<span class="peer-badge is-off">离线</span>';
-  } else if (pendingCount > 0) {
-    badgeHtml = `<span class="peer-badge is-warn">待审批 ${pendingCount}</span>`;
-  } else if (activeCount > 0) {
-    badgeHtml = `<span class="peer-badge is-live">运行中 ${activeCount}</span>`;
-  }
-
-  el.title = online
-    ? `切换到 ${name} 工作台${peer.version ? ' (' + peer.version + ')' : ''}`
-    : `${name} 工作台当前离线，点击仍可尝试打开`;
-  el.innerHTML = `
-    <span class="peer-switch-left">
-      <span class="peer-dot ${dotCls}" aria-hidden="true"></span>
-      ${ico('terminal', 'ico-xs')}
-      <span class="peer-switch-name">${escapeHtml(name)}</span>
-    </span>
-    <span class="peer-switch-right">
-      ${badgeHtml}
-      ${ico('external', 'ico-xs')}
-    </span>
+  bar.classList.remove('hidden');
+  bar.innerHTML = `
+    <div class="peer-pills-grid">
+      ${items.map((p) => {
+        const isSelf = Boolean(p.isSelf);
+        const online = Boolean(p.online);
+        const activeCount = Number(p.activeCount || 0);
+        const pendingCount = Number(p.pendingCount || 0);
+        const cls = ['peer-pill'];
+        if (isSelf) cls.push('is-self');
+        else if (online) cls.push('is-online');
+        else cls.push('is-offline');
+        if (!isSelf && online && pendingCount > 0) cls.push('is-pending');
+        const badge = (!isSelf && online && pendingCount > 0)
+          ? `<span class="peer-pill-badge is-pending">${pendingCount}</span>`
+          : (!isSelf && online && activeCount > 0)
+            ? `<span class="peer-pill-badge">${activeCount}</span>`
+            : '';
+        const title = isSelf
+          ? '当前工作台：Antigravity AW'
+          : online
+            ? `切换到 ${p.name || p.shortLabel} 工作台${p.version ? ' (' + p.version + ')' : ''}`
+            : `${p.name || p.shortLabel} 工作台当前离线，点击仍可尝试打开`;
+        return `
+          <button type="button" class="${cls.join(' ')}" data-peer-id="${escapeHtml(p.id)}" ${isSelf ? 'aria-current="page"' : ''} title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">
+            <span class="peer-pill-dot" aria-hidden="true"></span>
+            <span class="peer-pill-name">${escapeHtml(p.shortLabel)}</span>
+            ${badge}
+          </button>
+        `;
+      }).join('')}
+    </div>
   `;
 }
 
 async function pollPeerStatus(force = false) {
   if (!state.authenticated) return;
+  try {
+    const res = await api(`/api/peers/status${force ? '?force=1' : ''}`);
+    if (res && res.ok && Array.isArray(res.peers)) {
+      state.peersStatus = res;
+      const primary = res.peers.find((p) => p.id === 'codex') || res.peers[0] || null;
+      if (primary) {
+        state.peerStatus = {
+          ok: true,
+          configured: Boolean(primary.configured),
+          online: Boolean(primary.online),
+          peer: primary,
+        };
+      }
+      renderPeerSwitchPill();
+      if (state.sessionMoreOpen) renderContextBar();
+      return;
+    }
+  } catch {}
   try {
     const res = await api(`/api/peer/status${force ? '?force=1' : ''}`);
     if (res && res.ok) {
@@ -1161,6 +1477,12 @@ async function enterApp() {
   // Fire background loaders without blocking initial conversation display!
   const lanPromise = loadLanSessions();
   loadUsage(false);
+  api('/api/models').then((mData) => {
+    applyModelCatalogPayload(mData);
+    renderTopbar();
+    renderComposerMeta();
+    if (state.modelPopoverOpen) renderModelPopover();
+  }).catch(() => {});
   startPeerPolling();
   initLocalLinkRuntime({
     api,
@@ -1178,6 +1500,7 @@ async function enterApp() {
       if (!inp) return;
       const prefix = inp.value && !/\s$/.test(inp.value) ? ' ' : '';
       inp.value += `${prefix}@${fp} `;
+      saveCurrentDraft();
       inp.focus();
       autoResizeTextarea();
       showToast('已将路径引用到输入框');
@@ -1565,8 +1888,16 @@ function handleSseEvent(ev) {
     return;
   }
 
+  if (ev.type === 'models_updated') {
+    applyModelCatalogPayload(ev);
+    renderTopbar();
+    renderComposerMeta();
+    if (state.modelPopoverOpen) renderModelPopover();
+    return;
+  }
+
   if (ev.type === 'desktop_bridge_updated') {
-    loadDesktopBridgeStatus();
+    loadDesktopBridgeStatus(true);
     loadDesktopSessions();
     return;
   }
@@ -1577,8 +1908,14 @@ function handleSseEvent(ev) {
         markSessionRunning(ev.sessionId);
       } else if (ev.status === 'idle') {
         clearSessionRunning(ev.sessionId);
+        const finMs = parseTimestampMs(ev.lastFinishedAt || ev.completedAt);
+        if (finMs > 0) recordSessionFinished(ev.sessionId, finMs);
       }
       updateLanListStatus(ev.sessionId, ev.status, ev.attentionState, ev.hasPendingQuestion);
+      if (typeof ev.pendingPermissionCount === 'number') {
+        const hit = state.lanSessions.find((x) => x.sessionId === ev.sessionId);
+        if (hit) hit.pendingPermissionCount = ev.pendingPermissionCount;
+      }
     } else if (ev.type === 'session_meta' && ev.title) {
       updateLanListTitle(ev.sessionId, ev.title);
     }
@@ -1589,6 +1926,9 @@ function handleSseEvent(ev) {
         s.status = ev.status;
         if (ev.attentionState) s.attentionState = ev.attentionState;
         if (typeof ev.hasPendingQuestion === 'boolean') s.hasPendingQuestion = ev.hasPendingQuestion;
+        if (typeof ev.pendingPermissionCount === 'number') s.pendingPermissionCount = ev.pendingPermissionCount;
+        if (ev.lastFinishedAt) s.lastFinishedAt = ev.lastFinishedAt;
+        if (ev.completedAt) s.completedAt = ev.completedAt;
         renderTopbar();
         renderComposerState();
         renderActiveTasksPill();
@@ -1668,6 +2008,8 @@ function handleSseEvent(ev) {
         }
         if (ev.modeId) s.modeId = ev.modeId;
         if (ev.modelId) s.modelId = ev.modelId;
+        if (ev.thoughtLevel) s.thoughtLevel = ev.thoughtLevel;
+        if (ev.effectiveModelId) s.effectiveModelId = ev.effectiveModelId;
         if (typeof ev.autoApprove === 'boolean') s.autoApprove = ev.autoApprove;
         if (ev.configOptions) s.configOptions = ev.configOptions;
         if (ev.commands) s.commands = ev.commands;
@@ -1682,6 +2024,7 @@ function handleSseEvent(ev) {
         s.status = 'idle';
         if (ev.attentionState) s.attentionState = ev.attentionState;
         if (typeof ev.hasPendingQuestion === 'boolean') s.hasPendingQuestion = ev.hasPendingQuestion;
+        if (typeof ev.pendingPermissionCount === 'number') s.pendingPermissionCount = ev.pendingPermissionCount;
         for (const it of s.items) {
           if (it._streaming) delete it._streaming;
         }
@@ -1692,8 +2035,19 @@ function handleSseEvent(ev) {
           }
         }
         playChime('done');
-        const doneIso = new Date().toISOString();
+        const doneMs = parseTimestampMs(ev.lastFinishedAt || ev.completedAt) || Date.now();
+        const doneIso = new Date(doneMs).toISOString();
         s.updatedAt = doneIso;
+        s.lastFinishedAt = doneIso;
+        s.completedAt = doneIso;
+        const finishedConvId = (state.activeKind === 'desktop' && state.activeDesktop && state.linkedSession?.id === ev.sessionId)
+          ? state.activeDesktop.id
+          : ev.sessionId;
+        recordSessionFinished(finishedConvId, doneMs);
+        if (finishedConvId !== ev.sessionId) recordSessionFinished(ev.sessionId, doneMs);
+        if (document.visibilityState === 'visible' && document.hasFocus()) {
+          markConvRead(finishedConvId, ev.sessionId);
+        }
         bumpConversationActivityLocal(ev.sessionId, doneIso);
         const finishedKey = state.activeKind === 'desktop' && state.activeDesktop && state.linkedSession?.id === ev.sessionId
           ? `desktop:${state.activeDesktop.id}`
@@ -1712,10 +2066,21 @@ function handleSseEvent(ev) {
       }
     } else if (ev.type === 'turn_done') {
       clearSessionRunning(ev.sessionId);
+      const doneMs = parseTimestampMs(ev.lastFinishedAt || ev.completedAt) || Date.now();
+      const doneIso = new Date(doneMs).toISOString();
+      recordSessionFinished(ev.sessionId, doneMs);
+      const linkedDesk = (state.desktopSessions || []).find((c) => c.id === ev.sessionId || c.linkedLanSessionId === ev.sessionId);
+      if (linkedDesk) {
+        linkedDesk.lastFinishedAt = doneIso;
+        linkedDesk.completedAt = doneIso;
+        recordSessionFinished(linkedDesk.id, doneMs);
+      }
       playChime('done');
       showToast(ev.hasPendingQuestion ? '后台会话等待确认' : '后台会话已完成');
       if (ev.attentionState) updateLanListStatus(ev.sessionId, 'idle', ev.attentionState, ev.hasPendingQuestion);
-      bumpConversationActivityLocal(ev.sessionId);
+      bumpConversationActivityLocal(ev.sessionId, doneIso);
+      renderActiveTasksPill();
+      renderSidebar();
       scheduleSidebarRefresh(500);
     }
   }
@@ -1885,12 +2250,7 @@ async function loadSettings() {
   state.newSessionRoute = ['auto', 'desktop', 'lan'].includes(state.config?.newSessionRoute) ? state.config.newSessionRoute : 'auto';
   state.desktopSendMode = state.config?.desktopSendMode === 'dispatch' ? 'dispatch' : 'handoff';
   state.runningSendPolicy = state.config?.runningSendPolicy === 'interrupt' ? 'interrupt' : 'queue';
-  if (Array.isArray(data.knownConfigOptions) && data.knownConfigOptions.length) {
-    state.knownConfigOptions = data.knownConfigOptions;
-  }
-  if (data.modelCatalog?.modelThoughtLevels) {
-    state.modelThoughtLevels = { ...DEFAULT_MODEL_THOUGHT_LEVELS, ...data.modelCatalog.modelThoughtLevels };
-  }
+  applyModelCatalogPayload(data);
   if (!state.pendingModelId && state.config?.defaultModel) {
     state.pendingModelId = state.config.defaultModel;
   }
@@ -1931,6 +2291,7 @@ async function loadLanSessions() {
       state.pendingPermissions = data.pendingPermissions;
       renderPermissions();
     }
+    syncRunningTransitions(buildUnifiedConversations());
     renderSidebar();
     renderActiveTasksPill();
   } catch {}
@@ -1948,14 +2309,15 @@ async function loadDesktopSessions() {
     state.desktopSessions = data.conversations || [];
     state.desktopProjects = data.projects || [];
     state.bridgeOnline = Boolean(data.bridgeOnline);
+    syncRunningTransitions(buildUnifiedConversations());
     renderSidebar();
     renderActiveTasksPill();
   } catch {}
 }
 
-async function loadDesktopBridgeStatus() {
+async function loadDesktopBridgeStatus(force = false) {
   try {
-    state.desktopBridge = await api('/api/desktop/bridge/status');
+    state.desktopBridge = await api(`/api/desktop/bridge/status${force ? '?force=1' : ''}`);
     state.bridgeOnline = Boolean(state.desktopBridge?.online);
   } catch {
     state.desktopBridge = { configured: false, online: false };
@@ -2010,6 +2372,7 @@ async function loadUsage(force = false) {
     state.usageLoading = false;
     renderQuotaMini();
     if (state.quotaTipsOpen) renderQuotaTips();
+    if (state.modelPopoverOpen) renderModelPopover();
   }
 }
 
@@ -2020,6 +2383,7 @@ function isSwarmCurrentlyLive(swarm) {
 }
 
 async function openLanSession(sessionId, cwd = '', { resetStack = true } = {}) {
+  saveCurrentDraft();
   const navSeq = ++activeNavSeq;
   closeMobileDrawers();
   showToast('正在加载会话...', 3000);
@@ -2045,7 +2409,8 @@ async function openLanSession(sessionId, cwd = '', { resetStack = true } = {}) {
     state.stoppedByUser = false;
     state.sessionMoreOpen = false;
     state.stepsBannerOpen = false;
-    state.lanViewMode = isSwarmCurrentlyLive(sess.swarm) ? 'swarm' : 'chat';
+    // P0-1: Always open into Chat view by default; user clicks topbar Swarm capsule explicitly
+    state.lanViewMode = 'chat';
     state.swarmSubTab = 'board';
     state.chatVisibleLimit = 40;
     state.fsPath = sess.cwd || state.fsPath;
@@ -2054,11 +2419,12 @@ async function openLanSession(sessionId, cwd = '', { resetStack = true } = {}) {
       state.gitStatusCwd = '';
     }
     state.userScrolledUp = false;
+    markConvRead(sess.id);
     if (sess.status === 'running' || sess.status === 'awaiting_permission') {
       markSessionRunning(sess.id, Date.parse(sess.updatedAt || ''));
     }
     if (Array.isArray(sess.configOptions) && sess.configOptions.some((o) => o.id === 'model')) {
-      state.knownConfigOptions = sess.configOptions;
+      mergeKnownConfigOptions(sess.configOptions);
     }
     sfx.pageSwitch();
     renderAll();
@@ -2176,6 +2542,7 @@ async function startNewTaskDraft({
   initialPrompt = null,
   handoff = null,
 } = {}) {
+  saveCurrentDraft();
   const targetCwd = cwd || state.config?.defaultCwd || '/';
   if (!forceDraft && state.newSessionRoute === 'lan') {
     return createLanSession(targetCwd);
@@ -2274,6 +2641,7 @@ function toggleDraftRouteTarget() {
 }
 
 async function createLanSession(cwd, opts = {}) {
+  saveCurrentDraft();
   const navSeq = ++activeNavSeq;
   closeMobileDrawers();
   closeModal();
@@ -2302,7 +2670,7 @@ async function createLanSession(cwd, opts = {}) {
     state.fsPath = data.session.cwd;
     state.userScrolledUp = false;
     if (Array.isArray(data.session.configOptions) && data.session.configOptions.some((o) => o.id === 'model')) {
-      state.knownConfigOptions = data.session.configOptions;
+      mergeKnownConfigOptions(data.session.configOptions);
     }
     sfx.success();
     await loadLanSessions();
@@ -2323,6 +2691,7 @@ async function createLanSession(cwd, opts = {}) {
 }
 
 async function openDesktopConversation(convId, { silent = false, resetStack = true, pushCurrent = false } = {}) {
+  saveCurrentDraft();
   const navSeq = ++activeNavSeq;
   closeMobileDrawers();
   let pushedEntry = null;
@@ -2361,17 +2730,19 @@ async function openDesktopConversation(convId, { silent = false, resetStack = tr
     state.stoppedByUser = false;
     state.sessionMoreOpen = false;
     state.stepsBannerOpen = false;
-    state.desktopViewMode = isSwarmCurrentlyLive(data.conversation.swarm) ? 'swarm' : 'chat';
+    // P0-1: Always open into Chat view by default; user clicks topbar Swarm capsule explicitly
+    state.desktopViewMode = 'chat';
     state.swarmSubTab = 'board';
     state.chatVisibleLimit = 40;
     state.userScrolledUp = false;
+    markConvRead(data.conversation.id, data.linkedSession?.id || data.conversation.linkedLanSessionId || '');
     if (state.linkedSession && (state.linkedSession.status === 'running' || state.linkedSession.status === 'awaiting_permission')) {
       markSessionRunning(state.linkedSession.id, Date.parse(state.linkedSession.updatedAt || ''));
     } else if (data.conversation.isActive || data.conversation.status === 'running') {
       markSessionRunning(data.conversation.id, Date.parse(data.conversation.updatedAt || ''));
     }
     if (Array.isArray(state.linkedSession?.configOptions) && state.linkedSession.configOptions.some((o) => o.id === 'model')) {
-      state.knownConfigOptions = state.linkedSession.configOptions;
+      mergeKnownConfigOptions(state.linkedSession.configOptions);
     } else if (data.conversation.model) {
       // Sync bottom model selector to the desktop conversation's actual model!
       const parsed = parseCompositeModelId(data.conversation.model);
@@ -2550,6 +2921,15 @@ function buildUnifiedConversations() {
       c.lastActivityAt || c.updatedAt,
       lanHit ? (lanHit.lastActivityAt || lanHit.updatedAt) : '',
     );
+    const latestFinished = newerIso(
+      c.lastFinishedAt || c.completedAt || '',
+      lanHit ? (lanHit.lastFinishedAt || lanHit.completedAt || '') : '',
+    );
+    const lastActivityMs = Math.max(
+      Number(c.lastActivityMs || 0),
+      Number(lanHit?.lastActivityMs || 0),
+      parseTimestampMs(latestActivity || c.updatedAt),
+    );
     const resolvedModel = (lanHit?.modelId || c.model || '');
     unified.push({
       ...c,
@@ -2557,6 +2937,10 @@ function buildUnifiedConversations() {
       model: resolvedModel,
       updatedAt: latestActivity || c.updatedAt,
       lastActivityAt: latestActivity || c.updatedAt,
+      lastActivityMs,
+      lastFinishedAt: latestFinished || c.lastFinishedAt || '',
+      completedAt: latestFinished || c.completedAt || '',
+      pendingPermissionCount: Number(lanHit?.pendingPermissionCount || c.pendingPermissionCount || (linkedPerm ? 1 : 0)),
       isActive,
       hasPendingQuestion,
       attentionState,
@@ -2602,6 +2986,10 @@ function buildUnifiedConversations() {
       workspacePath,
       updatedAt: s.lastActivityAt || s.updatedAt,
       lastActivityAt: s.lastActivityAt || s.updatedAt,
+      lastActivityMs: Math.max(Number(s.lastActivityMs || 0), parseTimestampMs(s.lastActivityAt || s.updatedAt)),
+      lastFinishedAt: s.lastFinishedAt || s.completedAt || '',
+      completedAt: s.completedAt || s.lastFinishedAt || '',
+      pendingPermissionCount: Number(s.pendingPermissionCount || (s.status === 'awaiting_permission' ? 1 : 0)),
       createdAt: s.createdAt || s.updatedAt,
       lastUserInputTime: s.lastActivityAt || s.updatedAt,
       pinned: Boolean(s.pinned),
@@ -2623,11 +3011,13 @@ function buildUnifiedConversations() {
 
 function renderActiveTasksPill() {
   const pill = $('activeTasksPill');
+  const now = Date.now();
   const all = buildUnifiedConversations().filter((c) => !c.archived);
   const permCount = all.filter((c) => getConvAttention(c) === 'awaiting_permission').length;
   const confirmCount = all.filter((c) => getConvAttention(c) === 'awaiting_confirm').length;
   const runCount = all.filter((c) => getConvAttention(c) === 'running').length;
-  const total = permCount + confirmCount + runCount;
+  const recentDoneCount = all.filter((c) => isConvRecentlyFinishedUnread(c, now)).length;
+  const total = permCount + confirmCount + runCount + recentDoneCount;
 
   const chip = $('filterRunningChip');
   if (chip) {
@@ -2639,12 +3029,13 @@ function renderActiveTasksPill() {
     return;
   }
   pill.classList.remove('hidden');
-  pill.classList.remove('live', 'warn', 'confirm');
+  pill.classList.remove('live', 'warn', 'confirm', 'done-unread');
 
   const parts = [];
   if (permCount > 0) parts.push(`${permCount} 待审批`);
   if (confirmCount > 0) parts.push(`${confirmCount} 待确认`);
   if (runCount > 0) parts.push(`${runCount} 运行中`);
+  if (recentDoneCount > 0) parts.push(`${recentDoneCount} 刚完成`);
 
   let dotCls = 'running';
   if (permCount > 0) {
@@ -2653,17 +3044,21 @@ function renderActiveTasksPill() {
   } else if (confirmCount > 0) {
     pill.classList.add('confirm');
     dotCls = 'awaiting_confirm';
-  } else {
+  } else if (runCount > 0) {
     pill.classList.add('live');
     dotCls = 'running';
+  } else {
+    pill.classList.add('done-unread');
+    dotCls = 'recent_done';
   }
   pill.innerHTML = `<span class="dot ${dotCls}"></span><span>${parts.join(' · ')}</span>`;
 }
 
 function sortDesktopList(list) {
   const mode = SORT_LABELS[state.sortMode] ? state.sortMode : 'active_pinned_updated';
-  const getTime = (c) => Date.parse(c.lastActivityAt || c.updatedAt || 0) || 0;
-  const getAttPri = (c) => ATTENTION_META[getConvAttention(c)]?.priority ?? 3;
+  const now = Date.now();
+  const prevOrder = state.lastSidebarOrder;
+  const JITTER_MS = 3000;
   return [...list].sort((a, b) => {
     if (mode === 'active_pinned_updated' || mode === 'pinned_updated') {
       const ap = a.pinned ? 1 : 0;
@@ -2671,11 +3066,20 @@ function sortDesktopList(list) {
       if (ap !== bp) return bp - ap;
     }
     if (mode === 'active_pinned_updated') {
-      const aPri = getAttPri(a);
-      const bPri = getAttPri(b);
-      if (aPri !== bPri) return aPri - bPri;
+      const aTier = getConvEffectiveTier(a, now);
+      const bTier = getConvEffectiveTier(b, now);
+      if (aTier !== bTier) return aTier - bTier;
     }
-    return getTime(b) - getTime(a);
+    const ta = getConvActivityMs(a);
+    const tb = getConvActivityMs(b);
+    const diff = tb - ta;
+    // Anti-jump stability: within 3s jitter window (or 5s if either is currently viewed), keep previous relative order
+    const tol = (isCurrentConv(a) || isCurrentConv(b)) ? 5000 : JITTER_MS;
+    if (Math.abs(diff) <= tol && prevOrder && prevOrder.has(a.id) && prevOrder.has(b.id)) {
+      return prevOrder.get(a.id) - prevOrder.get(b.id);
+    }
+    if (diff !== 0) return diff;
+    return String(a.id || '').localeCompare(String(b.id || ''));
   });
 }
 
@@ -2683,14 +3087,21 @@ function renderDesktopCard(c) {
   const isLan = c._kind === 'lan';
   const active = isCurrentConv(c);
   const att = getConvAttention(c);
+  const recentDone = att === 'idle' && isConvRecentlyFinishedUnread(c);
+  const hasDraft = hasUnsentDraftForConv(c);
   const dotCls = att !== 'idle'
     ? ATTENTION_META[att].dotCls
-    : c.hasSwarm ? 'swarm' : '';
+    : recentDone
+      ? 'recent_done'
+      : c.hasSwarm ? 'swarm' : '';
   const swarmPill = c.hasSwarm
-    ? `<span class="swarm-tag">${ico('users', 'ico-xs')}<span>${c.swarmSummary?.totalWorkers || ''}</span></span>`
+    ? `<span class="swarm-tag${c.isSwarmLive ? ' is-live' : ''}">${ico('users', 'ico-xs')}<span>${c.swarmSummary?.totalWorkers || ''}</span></span>`
     : '';
   const currentTag = active
     ? `<span class="session-current-tag">当前</span>`
+    : '';
+  const draftTag = hasDraft
+    ? `<span class="session-draft-tag">草稿</span>`
     : '';
   const pinIcon = c.pinned ? ico('pin', 'ico-xs') : '';
   const starIcon = c.starred ? `<span class="star-active" style="display:inline-flex;">${ico('starFilled', 'ico-xs')}</span>` : '';
@@ -2701,6 +3112,13 @@ function renderDesktopCard(c) {
     subLabel = `<span class="session-state-tag ${att}">${ATTENTION_META[att].label}</span>`;
     if (state.groupMode === 'all' && c.projectName) {
       subLabel += `<span class="session-meta-sep">·</span><span>${escapeHtml(c.projectName)}</span>`;
+    }
+  } else if (recentDone) {
+    subLabel = `<span class="session-state-tag recent_done">刚完成</span>`;
+    if (state.groupMode === 'all' && c.projectName) {
+      subLabel += `<span class="session-meta-sep">·</span><span>${escapeHtml(c.projectName)}</span>`;
+    } else if (modelNice) {
+      subLabel += `<span class="session-meta-sep">·</span><span>${escapeHtml(modelNice)}</span>`;
     }
   } else if (state.groupMode === 'all' && c.projectName) {
     subLabel = `<span>${escapeHtml(c.projectName)}</span>`;
@@ -2722,12 +3140,13 @@ function renderDesktopCard(c) {
     : c.title;
   return `
     <div class="session-item-row">
-      <button class="session-item ${active ? 'active' : ''}" ${openAttr} ${active ? 'aria-current="page"' : ''}>
+      <button class="session-item ${active ? 'active' : ''} ${recentDone ? 'is-recent-done' : ''}" ${openAttr} ${active ? 'aria-current="page"' : ''}>
         <div class="session-item-top">
           <span class="dot ${dotCls}"></span>
           ${pinIcon}${starIcon}
           <span class="session-item-title" title="${escapeHtml(titleHover)}">${escapeHtml(c.title)}</span>
           ${currentTag}
+          ${draftTag}
           ${swarmPill}
         </div>
         ${snippetHtml}
@@ -2778,21 +3197,33 @@ function renderSidebar() {
 
   const q = state.searchQuery.trim().toLowerCase();
   const box = $('sidebarList');
+  const prevScrollTop = box.scrollTop;
+  const now = Date.now();
+
+  const applySidebarHtml = (html) => {
+    if (html === state.lastSidebarHtml) return;
+    state.lastSidebarHtml = html;
+    box.innerHTML = html;
+    box.scrollTop = prevScrollTop;
+    syncSlidingTabs($('sidebar'));
+  };
 
   let list = buildUnifiedConversations().filter((c) => {
     if (state.filterMode === 'archived') return Boolean(c.archived);
     if (c.archived) return false;
     if (state.filterMode === 'starred' && !c.starred) return false;
     if (state.filterMode === 'swarm' && !c.hasSwarm) return false;
-    if (state.filterMode === 'running' && getConvAttention(c) === 'idle') return false;
+    if (state.filterMode === 'running' && getConvEffectiveTier(c, now) >= 4) return false;
     return true;
   });
 
   list = sortDesktopList(list);
+  const nextOrderMap = new Map();
+  list.forEach((c, idx) => nextOrderMap.set(c.id, idx));
+  state.lastSidebarOrder = nextOrderMap;
 
   if (!list.length) {
-    box.innerHTML = `<div style="padding:22px 10px;text-align:center;color:var(--text-dim);font-size:13px;">${q ? '未找到匹配的会话或正文' : '当前筛选条件下暂无会话'}</div>`;
-    syncSlidingTabs($('sidebar'));
+    applySidebarHtml(`<div style="padding:22px 10px;text-align:center;color:var(--text-dim);font-size:13px;">${q ? '未找到匹配的会话或正文' : '当前筛选条件下暂无会话'}</div>`);
     return;
   }
 
@@ -2833,8 +3264,7 @@ function renderSidebar() {
         </div>
       `;
     }
-    box.innerHTML = html;
-    syncSlidingTabs($('sidebar'));
+    applySidebarHtml(html);
     return;
   }
 
@@ -2867,6 +3297,7 @@ function renderSidebar() {
 
     // Group remaining conversations by Project
     const byProj = new Map();
+    const tierStateMap = ['awaiting_permission', 'awaiting_confirm', 'running', 'recent_done', 'idle'];
     for (const c of remaining) {
       const pid = c.projectId || 'outside-of-project';
       if (!byProj.has(pid)) {
@@ -2876,7 +3307,7 @@ function renderSidebar() {
           workspacePath: c.workspacePath || '',
           items: [],
           latestMs: 0,
-          bestAttPri: 3,
+          bestAttPri: 4,
           bestAttState: 'idle',
           activeCount: 0,
         });
@@ -2884,33 +3315,37 @@ function renderSidebar() {
       const g = byProj.get(pid);
       g.items.push(c);
       if (!g.workspacePath && c.workspacePath) g.workspacePath = c.workspacePath;
-      const ms = Date.parse(c.lastActivityAt || c.updatedAt || 0) || 0;
+      const ms = getConvActivityMs(c);
       if (ms > g.latestMs) g.latestMs = ms;
-      const att = getConvAttention(c);
-      const pri = ATTENTION_META[att]?.priority ?? 3;
-      if (pri < g.bestAttPri) {
-        g.bestAttPri = pri;
-        g.bestAttState = att;
+      const tier = getConvEffectiveTier(c, now);
+      if (tier < g.bestAttPri) {
+        g.bestAttPri = tier;
+        g.bestAttState = tierStateMap[tier] || 'idle';
       }
-      if (pri < 3) g.activeCount += 1;
+      if (tier < 4) g.activeCount += 1;
     }
 
+    const prevProjOrder = state.lastProjOrder;
     const projGroups = [...byProj.values()].sort((a, b) => {
       if (state.sortMode === 'active_pinned_updated') {
-        const aHas = a.bestAttPri < 3 ? 1 : 0;
-        const bHas = b.bestAttPri < 3 ? 1 : 0;
+        const aHas = a.bestAttPri < 4 ? 1 : 0;
+        const bHas = b.bestAttPri < 4 ? 1 : 0;
         if (aHas !== bHas) return bHas - aHas;
         if (aHas && bHas && a.bestAttPri !== b.bestAttPri) {
           return a.bestAttPri - b.bestAttPri;
         }
-        if (aHas && bHas && a.latestMs !== b.latestMs) {
-          return b.latestMs - a.latestMs;
-        }
       }
       if (a.id === 'outside-of-project') return 1;
       if (b.id === 'outside-of-project') return -1;
-      return b.latestMs - a.latestMs;
+      const diff = b.latestMs - a.latestMs;
+      if (Math.abs(diff) <= 3000 && prevProjOrder && prevProjOrder.has(a.id) && prevProjOrder.has(b.id)) {
+        return prevProjOrder.get(a.id) - prevProjOrder.get(b.id);
+      }
+      return diff || String(a.id).localeCompare(String(b.id));
     });
+    const nextProjOrder = new Map();
+    projGroups.forEach((g, idx) => nextProjOrder.set(g.id, idx));
+    state.lastProjOrder = nextProjOrder;
 
     for (const g of projGroups) {
       const hasActiveItem = g.items.some((it) => isCurrentConv(it));
@@ -2918,7 +3353,7 @@ function renderSidebar() {
       const addBtn = g.workspacePath
         ? `<button type="button" class="proj-group-add" data-proj-new="${escapeHtml(g.workspacePath)}" data-proj-id="${escapeHtml(g.id)}" data-proj-name="${escapeHtml(g.name)}" title="在 ${escapeHtml(g.name)} 新建会话">${ico('plus', 'ico-xs')}</button>`
         : '';
-      const collapsedStatusDot = !isOpen && g.bestAttPri < 3
+      const collapsedStatusDot = !isOpen && g.bestAttPri < 4
         ? `<span class="dot ${ATTENTION_META[g.bestAttState].dotCls}" title="${escapeHtml(ATTENTION_META[g.bestAttState].label)} (${g.activeCount})"></span>`
         : (hasActiveItem && !isOpen ? '<span class="proj-active-dot" title="包含当前会话"></span>' : '');
       html += `
@@ -2937,22 +3372,26 @@ function renderSidebar() {
         </div>
       `;
     }
-    box.innerHTML = html;
-    syncSlidingTabs($('sidebar'));
+    applySidebarHtml(html);
     return;
   }
 
-  // Flat All Conversations grouped by bucket (置顶 / 活跃中 / 今天 / 昨天 / 更早)
+  // Flat All Conversations grouped by bucket (置顶 / 需我处理 / 运行中 / 刚刚完成 / 今天 / 昨天 / 更早)
   const groups = new Map();
   const usePinnedBucket = (state.sortMode === 'active_pinned_updated' || state.sortMode === 'pinned_updated') && state.filterMode !== 'archived';
   const useActiveBucket = state.sortMode === 'active_pinned_updated' && state.filterMode !== 'archived';
   for (const c of list) {
     const refTime = c.lastActivityAt || c.updatedAt;
+    const tier = getConvEffectiveTier(c, now);
     let b;
     if (usePinnedBucket && c.pinned) {
       b = '置顶';
-    } else if (useActiveBucket && getConvAttention(c) !== 'idle') {
-      b = '活跃中';
+    } else if (useActiveBucket && (tier === 0 || tier === 1)) {
+      b = '需我处理';
+    } else if (useActiveBucket && tier === 2) {
+      b = '运行中';
+    } else if (useActiveBucket && tier === 3) {
+      b = '刚刚完成';
     } else {
       b = timeBucket(refTime, false);
     }
@@ -2965,8 +3404,7 @@ function renderSidebar() {
     html += `<div class="list-section-head"><span>${escapeHtml(label)}</span><span>${items.length}</span></div>`;
     html += items.map(renderDesktopCard).join('');
   }
-  box.innerHTML = html;
-  syncSlidingTabs($('sidebar'));
+  applySidebarHtml(html);
 }
 
 function hideSessionMoreMenu() {
@@ -3002,6 +3440,7 @@ function renderStepsBanner() {
   const doneCount = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
   const activeStep = steps.find((s) => s.status === 'in_progress') || steps.find((s) => s.status === 'pending') || steps[steps.length - 1];
   const allDone = doneCount >= steps.length;
+  const pct = Math.round((doneCount / Math.max(1, steps.length)) * 100);
   const isOpen = Boolean(state.stepsBannerOpen);
 
   const listHtml = isOpen
@@ -3024,6 +3463,7 @@ function renderStepsBanner() {
       <span class="steps-banner-ico">${allDone ? ico('checkCircle', 'ico-xs') : '<span class="dot running"></span>'}</span>
       <span class="steps-banner-count">${doneCount}/${steps.length}</span>
       <span class="steps-banner-current">${escapeHtml(allDone ? '全部步骤已完成' : (activeStep?.title || '执行中'))}</span>
+      <span class="steps-progress-track" aria-hidden="true"><i style="width:${pct}%"></i></span>
       <span class="steps-banner-chevron ${isOpen ? 'open' : ''}">${ico('chevronDown', 'ico-xs')}</span>
     </button>
     ${listHtml}
@@ -3080,7 +3520,8 @@ function renderTopbar() {
     const att = getConvAttention(s);
     const meta = ATTENTION_META[att];
     const folder = s.cwd ? s.cwd.split('/').filter(Boolean).pop() || '/' : '';
-    const modelNice = formatModelDisplay(s.modelId || getEffectiveModelState().modelVal);
+    const modelRaw = s.effectiveModelId || (s.modelId && s.thoughtLevel ? `${s.modelId}-${s.thoughtLevel}` : s.modelId) || getEffectiveModelState().modelVal;
+    const modelNice = formatModelDisplay(modelRaw);
     const parts = [
       `<span class="topbar-sub-state"><span class="dot ${meta.dotCls}"></span><span>${meta.label}</span>${elapsedHtml}</span>`,
     ];
@@ -3100,7 +3541,7 @@ function renderTopbar() {
     const stateStr = att !== 'idle'
       ? `<span class="topbar-sub-state"><span class="dot ${meta.dotCls}"></span><span>${meta.label}</span>${elapsedHtml}</span>`
       : `<span>${relTime(d.updatedAt)}</span>`;
-    const modelRaw = ls?.modelId || d.model || '';
+    const modelRaw = ls?.effectiveModelId || (ls?.modelId && ls?.thoughtLevel ? `${ls.modelId}-${ls.thoughtLevel}` : ls?.modelId) || d.model || '';
     const modelNice = formatModelDisplay(modelRaw);
     const parts = [stateStr];
     if (d.projectName) parts.push(`<span class="topbar-sub-sep">·</span><span title="${escapeHtml(d.workspacePath || d.projectName)}">${escapeHtml(d.projectName)}</span>`);
@@ -3158,19 +3599,37 @@ function renderContextBar() {
     }
   }
 
-  // 2. Compact Swarm / Chat view toggle in topbar (only when session has Swarm)
+  // 2. Non-intrusive Swarm entry/return capsule in topbar (only when session has Swarm)
   if (swarmBox) {
     if (targetObj.swarm) {
       const mode = isLan ? state.lanViewMode : state.desktopViewMode;
       const attr = isLan ? 'data-lview' : 'data-dview';
+      const sw = targetObj.swarm;
+      const swarmLive = isSwarmCurrentlyLive(sw);
+      const activeWorkers = Number(
+        sw.activeWorkers
+        ?? (Array.isArray(sw.members)
+          ? sw.members.filter((m) => !m.killed && !/^(monitor|narrator)$/i.test(m.name || '') && (m.state === 'working' || m.phase === 'RUNNING' || m.phase === 'WORKING')).length
+          : 0),
+      );
       swarmBox.classList.remove('hidden');
-      swarmBox.innerHTML = `
-        <div class="seg-tabs topbar-seg" data-sliding-tabs="1">
-          <button type="button" class="seg-tab ${mode === 'swarm' ? 'active' : ''}" ${attr}="swarm">${ico('users', 'ico-xs')}<span>Swarm</span></button>
-          <button type="button" class="seg-tab ${mode === 'chat' ? 'active' : ''}" ${attr}="chat">${ico('chat', 'ico-xs')}<span>对话</span></button>
-        </div>
-      `;
-      syncSlidingTabs(swarmBox);
+      if (mode === 'swarm') {
+        swarmBox.innerHTML = `
+          <button type="button" class="swarm-entry-pill is-viewing" ${attr}="chat" title="返回对话视图">
+            ${ico('chat', 'ico-xs')}
+            <span>返回对话</span>
+            ${swarmLive && activeWorkers > 0 ? `<span class="swarm-pill-sub">· ${activeWorkers} 运行中</span>` : ''}
+          </button>
+        `;
+      } else {
+        const liveLabel = activeWorkers > 0 ? `Swarm · ${activeWorkers} 运行中` : 'Swarm · 运行中';
+        swarmBox.innerHTML = `
+          <button type="button" class="swarm-entry-pill ${swarmLive ? 'is-live' : 'is-done'}" ${attr}="swarm" title="${swarmLive ? '查看运行中的 Swarm 蜂巢面板' : '查看已完成 Swarm 记录'}">
+            ${swarmLive ? '<span class="dot running"></span>' : ico('users', 'ico-xs')}
+            <span>${swarmLive ? liveLabel : 'Swarm'}</span>
+          </button>
+        `;
+      }
     } else {
       swarmBox.classList.add('hidden');
       swarmBox.innerHTML = '';
@@ -3315,14 +3774,39 @@ async function openSyncToDesktopModal(infoOverride = null) {
   let draftArchiveSource = !info.isLinkedContinuation;
   let cachedFallbackPrompt = '';
 
-  const probeBridge = async () => {
+  let bridgeCode = '';
+  let bridgeDiagnosis = '';
+  let bridgeFixSteps = [];
+  let bridgeHookInstalled = true;
+  let bridgeHookUpToDate = true;
+  let bridgeSource = '';
+  let bridgeFixCommand = 'agy-lan register-desktop';
+  let probing = false;
+  let repairingHook = false;
+
+  const applyBridgeState = (st) => {
+    state.desktopBridge = st || state.desktopBridge;
+    bridgeOnline = Boolean(st?.online);
+    state.bridgeOnline = bridgeOnline;
+    bridgeCode = st?.code || (bridgeOnline ? 'online' : 'desktop_offline');
+    bridgeReason = st?.reason || (bridgeOnline ? '桌面端桥接在线' : '桌面端桥接离线');
+    bridgeDiagnosis = st?.diagnosis || '';
+    bridgeFixSteps = Array.isArray(st?.fixSteps) ? st.fixSteps.filter(Boolean) : [];
+    bridgeHookInstalled = st?.hookInstalled !== false;
+    bridgeHookUpToDate = st?.hookUpToDate !== false;
+    bridgeSource = st?.address ? 'Desktop Bridge' : (st?.source || st?.mode || '');
+  };
+
+  const probeBridge = async (forceReconnect = false) => {
     try {
+      const statusReq = forceReconnect
+        ? api('/api/desktop/bridge/reconnect', { method: 'POST' }).catch(() => api('/api/desktop/bridge/status?force=1'))
+        : api('/api/desktop/bridge/status?force=1');
       const [st, rt] = await Promise.all([
-        api('/api/desktop/bridge/status'),
+        statusReq,
         api(`/api/new-session/route?cwd=${encodeURIComponent(info.cwd || '')}&preferred=desktop`),
       ]);
-      bridgeOnline = Boolean(st?.online);
-      bridgeReason = st?.reason || (bridgeOnline ? '桌面端桥接在线' : '桌面端桥接离线');
+      applyBridgeState(st);
       matchedProjectName = rt?.matchedProjectName || '';
       matchedProjectId = rt?.matchedProjectId || '';
     } catch (err) {
@@ -3331,13 +3815,19 @@ async function openSyncToDesktopModal(infoOverride = null) {
     }
   };
 
-  await probeBridge();
+  await probeBridge(false);
 
   const renderModalHtml = () => {
     const statusCls = bridgeOnline ? 'is-online' : 'is-offline';
+    const sourceBadge = bridgeOnline && bridgeSource ? ` · ${bridgeSource}` : '';
     const statusText = bridgeOnline
-      ? `桌面端在线${matchedProjectName ? ` · 目标项目：${matchedProjectName}` : ''}`
-      : `桌面端桥接离线（${bridgeReason}）`;
+      ? `桌面端在线${sourceBadge}${matchedProjectName ? ` · 目标项目：${matchedProjectName}` : ''}`
+      : (bridgeReason === '桌面端桥接离线' ? '桌面端当前离线' : `桌面端离线：${bridgeReason}`);
+    const needHookRepair = !bridgeHookInstalled || !bridgeHookUpToDate || bridgeCode === 'hook_missing' || bridgeCode === 'not_configured';
+    const stepsHtml = bridgeFixSteps.length
+      ? bridgeFixSteps.map((step, i) => `<div>${i + 1}. ${escapeHtml(step)}</div>`).join('')
+      : `<div>1. 打开宿主机桌面端 Antigravity（或发送任意消息激活桥接），再点击右上角「一键重测/重连」。</div>
+         <div>2. 若不想等待，直接点击下方「复制上下文兜底」，一键粘贴到桌面端即可继续。</div>`;
     return `
       <div class="sync-desk-form">
         <div class="sync-desk-status ${statusCls}">
@@ -3345,16 +3835,21 @@ async function openSyncToDesktopModal(infoOverride = null) {
             <span class="dot ${bridgeOnline ? 'running' : 'idle'}"></span>
             <span>${escapeHtml(statusText)}</span>
           </div>
-          <button type="button" class="btn btn-ghost btn-xs" id="syncDeskRefreshBtn">${ico('refresh', 'ico-xs')}<span>重测</span></button>
+          <button type="button" class="btn btn-ghost btn-xs" id="syncDeskRefreshBtn" ${probing ? 'disabled' : ''}>${ico('refresh', 'ico-xs')}<span>${probing ? '检测中...' : '一键重测/重连'}</span></button>
         </div>
         ${!bridgeOnline ? `
           <div class="sync-desk-offline-tip">
-            在桌面端 Antigravity 随便发一句话，或在桌面终端执行 <code>agy-lan register-desktop</code> 即可唤醒桥接；也可以直接点击下方「复制上下文」手动粘贴到桌面端。
+            <div class="sync-desk-tip-title">${ico('info', 'ico-xs')}<span>${escapeHtml(bridgeDiagnosis || '桌面端暂未连上，可一键修复或使用兜底方案：')}</span></div>
+            <div class="sync-desk-tip-steps">${stepsHtml}</div>
+            <div class="sync-desk-tip-actions">
+              ${needHookRepair ? `<button type="button" class="btn btn-primary btn-xs" id="syncDeskRepairHookBtn" ${repairingHook ? 'disabled' : ''}>${ico('wrench', 'ico-xs')}<span>${repairingHook ? '修复中...' : '一键修复桌面 Hook'}</span></button>` : ''}
+              <button type="button" class="btn btn-ghost btn-xs" id="syncDeskCopyCmdBtn">${ico('terminal', 'ico-xs')}<span>复制唤醒命令</span></button>
+            </div>
           </div>
         ` : ''}
         <div class="field">
           <label for="syncDeskTitleInput">桌面端会话标题</label>
-          <input id="syncDeskTitleInput" type="text" value="${escapeHtml(draftTitle)}" maxlength="80" placeholder="输入同步到桌面端后的会话标题" />
+          <input id="syncDeskTitleInput" class="input" type="text" value="${escapeHtml(draftTitle)}" maxlength="80" placeholder="输入同步到桌面端后的会话标题" />
         </div>
         <div class="field">
           <label>同步方式</label>
@@ -3365,7 +3860,7 @@ async function openSyncToDesktopModal(infoOverride = null) {
         </div>
         <div class="field ${syncMode === 'continue' ? '' : 'hidden'}" id="syncDeskFollowUpField">
           <label for="syncDeskFollowUpInput">下一步指令（同步后立即让桌面端执行）</label>
-          <textarea id="syncDeskFollowUpInput" rows="3" placeholder="例如：请基于刚才的讨论继续优化并提交...">${escapeHtml(draftFollowUp)}</textarea>
+          <textarea id="syncDeskFollowUpInput" class="textarea" rows="3" placeholder="例如：请基于刚才的讨论继续优化并提交...">${escapeHtml(draftFollowUp)}</textarea>
         </div>
         <label class="sync-desk-check">
           <input id="syncDeskArchiveCheck" type="checkbox" ${draftArchiveSource ? 'checked' : ''} />
@@ -3373,7 +3868,7 @@ async function openSyncToDesktopModal(infoOverride = null) {
         </label>
         <div class="sync-desk-actions">
           <button type="button" class="btn btn-ghost btn-sm" id="syncDeskCancelBtn">取消</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="syncDeskCopyBtn">${ico('copy', 'ico-xs')}<span>复制上下文</span></button>
+          <button type="button" class="btn ${bridgeOnline ? 'btn-ghost' : 'btn-primary'} btn-sm" id="syncDeskCopyBtn">${ico('copy', 'ico-xs')}<span>${bridgeOnline ? '复制上下文' : '复制上下文兜底'}</span></button>
           <button type="button" class="btn btn-primary btn-sm" id="syncDeskSubmitBtn" ${bridgeOnline ? '' : 'disabled'}>${ico('monitor', 'ico-xs')}<span>立即同步到桌面端</span></button>
         </div>
       </div>
@@ -3395,11 +3890,45 @@ async function openSyncToDesktopModal(infoOverride = null) {
       body.querySelector('#syncDeskFollowUpInput')?.addEventListener('input', (e) => { draftFollowUp = e.target.value; });
       body.querySelector('#syncDeskArchiveCheck')?.addEventListener('change', (e) => { draftArchiveSource = Boolean(e.target.checked); });
       body.querySelector('#syncDeskCancelBtn')?.addEventListener('click', () => closeModal());
-      body.querySelector('#syncDeskRefreshBtn')?.addEventListener('click', async () => {
+      body.querySelector('#syncDeskRepairHookBtn')?.addEventListener('click', async () => {
+        if (repairingHook) return;
         sfx.tap();
         captureFormDrafts(body);
-        await probeBridge();
+        repairingHook = true;
         mountModal();
+        try {
+          const res = await api('/api/desktop/bridge/repair-hook', { method: 'POST' });
+          if (res?.status) applyBridgeState(res.status);
+          else await probeBridge(true);
+          sfx.success();
+          showToast(bridgeOnline ? 'Hook 已修复且桌面桥接已在线！' : '桌面 Hook 已修复，在桌面端发任意消息即可自动上线', 3000);
+        } catch (err) {
+          sfx.error();
+          showToast(err?.message || '修复 Hook 失败', 3000);
+        } finally {
+          repairingHook = false;
+          mountModal();
+        }
+      });
+      body.querySelector('#syncDeskCopyCmdBtn')?.addEventListener('click', async () => {
+        sfx.tap();
+        try {
+          await navigator.clipboard.writeText(bridgeFixCommand);
+          showToast(`已复制命令：${bridgeFixCommand}`, 2200);
+        } catch {
+          showToast('复制失败，请手动输入命令', 2200);
+        }
+      });
+      body.querySelector('#syncDeskRefreshBtn')?.addEventListener('click', async () => {
+        if (probing) return;
+        sfx.tap();
+        captureFormDrafts(body);
+        probing = true;
+        mountModal();
+        await probeBridge(true);
+        probing = false;
+        mountModal();
+        showToast(bridgeOnline ? '桌面端桥接已连接，可以一键同步' : `桌面端仍离线：${bridgeReason}`, 2400);
       });
       body.querySelectorAll('[data-sync-mode]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -3472,7 +4001,7 @@ async function openSyncToDesktopModal(infoOverride = null) {
           }
           sfx.success();
           closeModal();
-          showToast(`已同步到桌面端「${data.projectName || 'Antigravity'}」`, 2600);
+          showToast(data.deduplicated ? '该会话已同步，已直接定位到桌面端副本' : `已同步到桌面端「${data.projectName || 'Antigravity'}」`, 2600);
           await Promise.all([loadDesktopSessions(), loadLanSessions()]);
           if (data.id) {
             await openDesktopConversation(data.id, { resetStack: true });
@@ -4312,11 +4841,14 @@ function renderChat(autoScroll) {
         <div class="draft-empty-icon">${ico(isDeskTarget ? 'monitor' : 'terminal')}</div>
         <h2>在「${escapeHtml(projTitle)}」开启新任务</h2>
         <div class="draft-cwd-line" title="${escapeHtml(d.cwd || '')}">${escapeHtml(d.cwd || '')}</div>
-        <button type="button" class="draft-route-pill ${isDeskTarget ? 'is-desktop' : 'is-lan'}" data-toggle-draft-route="1" title="点击切换创建目标（同步桌面端 / 本地引擎）">
-          ${ico(isDeskTarget ? 'monitor' : 'terminal', 'ico-xs')}
-          <span>${escapeHtml(routeText)}</span>
-          <span class="draft-route-switch">切换</span>
-        </button>
+        <div class="draft-route-row">
+          <button type="button" class="draft-route-pill ${isDeskTarget ? 'is-desktop' : 'is-lan'}" data-toggle-draft-route="1" title="点击切换创建目标（同步桌面端 / 本地引擎）">
+            ${ico(isDeskTarget ? 'monitor' : 'terminal', 'ico-xs')}
+            <span>${escapeHtml(routeText)}</span>
+            <span class="draft-route-switch">切换</span>
+          </button>
+          ${!d.bridgeOnline ? `<button type="button" class="btn btn-ghost btn-xs draft-retest-btn" data-retest-desktop-bridge="1">${ico('refresh', 'ico-xs')}<span>重测桌面连接</span></button>` : ''}
+        </div>
         <p>${escapeHtml(hintText)}</p>
       </div>
     `;
@@ -4365,18 +4897,24 @@ function scrollToBottom(forceSettle = false) {
 }
 
 function getAllowedThoughtLevels(modelVal, thoughtOpt) {
-  const allOpts = thoughtOpt?.options || [
-    { value: 'low', name: 'Low' },
-    { value: 'medium', name: 'Medium' },
-    { value: 'high', name: 'High' },
-    { value: 'xhigh', name: 'Extra' },
-  ];
-  const allowedIds = state.modelThoughtLevels?.[modelVal];
+  const baseMap = new Map();
+  for (const o of ALL_THOUGHT_OPTIONS) baseMap.set(o.value, o);
+  for (const o of thoughtOpt?.options || []) {
+    if (o && o.value) baseMap.set(o.value, { value: o.value, name: o.name || THOUGHT_LABELS[o.value] || o.value });
+  }
+  const meta = state.modelMetaById?.[modelVal];
+  const allowedIds = Array.isArray(meta?.thoughtLevels)
+    ? meta.thoughtLevels
+    : Array.isArray(meta?.efforts)
+      ? meta.efforts
+      : state.modelThoughtLevels?.[modelVal];
   if (Array.isArray(allowedIds)) {
-    return allOpts.filter((o) => allowedIds.includes(o.value));
+    return allowedIds.map((id) => baseMap.get(id) || { value: id, name: THOUGHT_LABELS[id] || id });
   }
   if (/orchestrator/i.test(modelVal || '')) return [];
-  return allOpts.filter((o) => o.value !== 'xhigh');
+  const allOpts = [...baseMap.values()];
+  if (thoughtOpt?.options?.length) return thoughtOpt.options;
+  return allOpts.filter((o) => o.value !== 'max');
 }
 
 function getEffectiveModelState() {
@@ -4384,14 +4922,21 @@ function getEffectiveModelState() {
   const liveOpts = Array.isArray(writable?.configOptions) && writable.configOptions.length
     ? writable.configOptions
     : state.knownConfigOptions || [];
-  const modelOpt = liveOpts.find((o) => o.id === 'model') || null;
-  const thoughtOpt = liveOpts.find((o) => o.id === 'thought_level') || null;
+  const catalogModelOpt = (state.knownConfigOptions || []).find((o) => o.id === 'model') || null;
+  const liveModelOpt = liveOpts.find((o) => o.id === 'model') || null;
+  // Prefer richer/fresher catalog options if live session has fewer or outdated entries
+  const modelOpt = (catalogModelOpt && (!liveModelOpt || (catalogModelOpt.options?.length || 0) > (liveModelOpt.options?.length || 0)))
+    ? { ...catalogModelOpt, currentValue: liveModelOpt?.currentValue || catalogModelOpt.currentValue }
+    : (liveModelOpt || catalogModelOpt);
+  const thoughtOpt = liveOpts.find((o) => o.id === 'thought_level')
+    || (state.knownConfigOptions || []).find((o) => o.id === 'thought_level')
+    || null;
   const modelVal = writable
-    ? (modelOpt?.currentValue || writable.modelId || state.pendingModelId || state.config?.defaultModel || '')
+    ? (writable.modelId || modelOpt?.currentValue || state.pendingModelId || state.config?.defaultModel || '')
     : (state.pendingModelId || state.config?.defaultModel || modelOpt?.currentValue || '');
   const allowedThoughts = getAllowedThoughtLevels(modelVal, thoughtOpt);
   let thoughtVal = writable
-    ? (thoughtOpt?.currentValue || state.pendingThoughtLevel || state.config?.defaultThoughtLevel || '')
+    ? (writable.thoughtLevel || thoughtOpt?.currentValue || state.pendingThoughtLevel || state.config?.defaultThoughtLevel || '')
     : (state.pendingThoughtLevel || state.config?.defaultThoughtLevel || thoughtOpt?.currentValue || '');
   if (allowedThoughts.length > 0 && !allowedThoughts.some((t) => t.value === thoughtVal)) {
     thoughtVal = allowedThoughts.find((t) => t.value === 'high')?.value || allowedThoughts[0].value;
@@ -4399,9 +4944,152 @@ function getEffectiveModelState() {
   if (allowedThoughts.length === 0) thoughtVal = '';
 
   const modelName = modelOpt?.options?.find((o) => o.value === modelVal)?.name
-    || (modelVal ? modelVal : '默认模型');
-  const thoughtName = allowedThoughts.find((o) => o.value === thoughtVal)?.name || '';
+    || KNOWN_MODEL_DISPLAY[modelVal]
+    || (modelVal ? formatModelDisplay(modelVal) : '默认模型');
+  const thoughtName = allowedThoughts.find((o) => o.value === thoughtVal)?.name || THOUGHT_LABELS[thoughtVal] || '';
   return { writable, modelOpt, thoughtOpt, allowedThoughts, modelVal, thoughtVal, modelName, thoughtName };
+}
+
+function getModelQuotaBadgeHtml(modelOption) {
+  const mVal = String(modelOption?.value || '').toLowerCase();
+  const meta = state.modelMetaById?.[modelOption?.value] || null;
+  // 1. Direct per-model quota metadata if provided by backend (flat or { fiveHour, weekly })
+  const rawQuota = modelOption?.quota || meta?.quota || null;
+  const direct = rawQuota && (rawQuota.fiveHour || rawQuota.weekly)
+    ? ((rawQuota.fiveHour && !rawQuota.fiveHour.disabled) ? rawQuota.fiveHour : (rawQuota.weekly || rawQuota.fiveHour))
+    : rawQuota;
+  if (direct && (direct.percentNum != null || direct.percent || direct.disabled)) {
+    const sev = getQuotaSeverityClass(direct);
+    const pct = direct.disabled || direct.percentNum == null ? 0 : Math.min(100, Math.max(0, direct.percentNum));
+    const cd = formatQuotaCountdown(direct.resetAtIso, true) || '';
+    const txt = direct.disabled ? '停用' : `${direct.percent || `${Math.round(pct)}%`}`;
+    return `
+      <span class="model-pop-quota ${sev}" title="${escapeHtml(direct.resetAt ? `重置：${direct.resetAt}` : '实时配额')}">
+        <span class="model-pop-qbar"><i style="width:${pct}%"></i></span>
+        <span class="model-pop-qtxt">${escapeHtml(txt)}${cd ? ` · ${escapeHtml(cd)}` : ''}</span>
+      </span>
+    `;
+  }
+  // 2. Fallback to grouped live usage rows (preferring backend meta.groupKey)
+  const rows = state.usage?.rows || [];
+  if (!rows.length) return '';
+  const groups = groupQuotaRows(rows);
+  const gKey = meta?.groupKey || (/gemini|orchestrator/i.test(mVal) ? 'gemini' : 'claude');
+  const bucket = groups.find((g) => g.key === gKey);
+  if (!bucket) return '';
+  const row = (bucket.fiveHour && !bucket.fiveHour.disabled) ? bucket.fiveHour : (bucket.weekly || bucket.fiveHour);
+  if (!row) return '';
+  const sev = getQuotaSeverityClass(row);
+  const pct = row.disabled || row.percentNum == null ? 0 : Math.min(100, Math.max(0, row.percentNum));
+  const prio = pickPriorityReset(bucket.fiveHour, bucket.weekly);
+  const cd = prio?.row ? (formatQuotaCountdown(prio.row.resetAtIso, true) || '') : '';
+  const txt = row.disabled ? '停用' : (row.percent || `${Math.round(pct)}%`);
+  const titleHint = `${bucket.fullTitle} · ${row.disabled ? '当前受限' : `剩余 ${txt}`}${prio?.row?.resetAt ? ` · ${prio.label} ${prio.row.resetAt}` : ''}`;
+  return `
+    <span class="model-pop-quota ${sev}" title="${escapeHtml(titleHint)}">
+      <span class="model-pop-qbar"><i style="width:${pct}%"></i></span>
+      <span class="model-pop-qtxt">${escapeHtml(txt)}${cd ? ` · ${escapeHtml(cd)}` : ''}</span>
+    </span>
+  `;
+}
+
+function mergeKnownConfigOptions(nextOpts = []) {
+  if (!Array.isArray(nextOpts) || !nextOpts.length) return;
+  const curList = Array.isArray(state.knownConfigOptions) ? state.knownConfigOptions : [];
+  const curModelOpt = curList.find((o) => o.id === 'model');
+  const nextModelOpt = nextOpts.find((o) => o.id === 'model');
+  const curLen = curModelOpt?.options?.length || 0;
+  const nextLen = nextModelOpt?.options?.length || 0;
+  if (curModelOpt && nextModelOpt && nextLen < curLen) {
+    // Preserve richer dynamic /api/models catalog while adopting updated currentValue & non-model options
+    const mergedModel = { ...curModelOpt, currentValue: nextModelOpt.currentValue || curModelOpt.currentValue };
+    state.knownConfigOptions = [mergedModel, ...nextOpts.filter((o) => o.id !== 'model')];
+  } else {
+    state.knownConfigOptions = nextOpts;
+  }
+}
+
+function buildEffectiveModelIdLocal(modelId, thoughtLevel) {
+  const m = String(modelId || '').trim();
+  const t = String(thoughtLevel || '').trim();
+  if (!m) return '';
+  if (!t || /^gemini-pro-orchestrator/i.test(m)) return m;
+  return `${m}-${t}`;
+}
+
+function applyModelCatalogPayload(data) {
+  if (!data) return;
+  if (Array.isArray(data.knownConfigOptions) && data.knownConfigOptions.length) {
+    state.knownConfigOptions = data.knownConfigOptions;
+  } else if (Array.isArray(data.configOptions) && data.configOptions.length) {
+    state.knownConfigOptions = data.configOptions;
+  }
+  const thoughtLevels = data.modelThoughtLevels || data.modelCatalog?.modelThoughtLevels || data.catalog?.modelThoughtLevels;
+  if (thoughtLevels && typeof thoughtLevels === 'object') {
+    state.modelThoughtLevels = { ...DEFAULT_MODEL_THOUGHT_LEVELS, ...thoughtLevels };
+  }
+  const modelList = Array.isArray(data.models) && data.models.length
+    ? data.models
+    : (Array.isArray(data.modelCatalog?.models) && data.modelCatalog.models.length
+      ? data.modelCatalog.models
+      : (Array.isArray(data.catalog?.models) ? data.catalog.models : []));
+  if (modelList.length) {
+    const metaById = {};
+    const options = [];
+    for (const m of modelList) {
+      const val = m.id || m.value;
+      if (!val) continue;
+      metaById[val] = m;
+      options.push({
+        value: val,
+        name: m.name || m.displayName || KNOWN_MODEL_DISPLAY[val] || formatModelDisplay(val),
+        description: m.description || '',
+        quota: m.quota || null,
+      });
+      if (Array.isArray(m.thoughtLevels || m.efforts)) {
+        state.modelThoughtLevels[val] = m.thoughtLevels || m.efforts;
+      }
+    }
+    state.modelMetaById = { ...state.modelMetaById, ...metaById };
+    if (options.length) {
+      const existing = (state.knownConfigOptions || []).filter((o) => o.id !== 'model');
+      const prevModel = (state.knownConfigOptions || []).find((o) => o.id === 'model');
+      state.knownConfigOptions = [
+        { ...(prevModel || {}), id: 'model', name: 'Model', options },
+        ...existing,
+      ];
+    }
+  }
+  if (data.usage && Array.isArray(data.usage.rows)) {
+    state.usage = data.usage;
+    state.usageLoadedAt = Date.now();
+    renderQuotaMini();
+  }
+}
+
+async function refreshModelsAndQuota() {
+  if (state.modelsRefreshing) return;
+  state.modelsRefreshing = true;
+  if (state.modelPopoverOpen) renderModelPopover();
+  try {
+    const [modelRes] = await Promise.allSettled([
+      api('/api/models/refresh', { method: 'POST' }).catch(() => api('/api/models').catch(() => api('/api/settings'))),
+      loadUsage(true),
+    ]);
+    if (modelRes.status === 'fulfilled' && modelRes.value) {
+      applyModelCatalogPayload(modelRes.value);
+    }
+    sfx.success();
+    showToast('已刷新最新模型列表与实时配额', 1800);
+  } catch (err) {
+    sfx.error();
+    showToast(err?.message || '刷新模型失败', 2600);
+  } finally {
+    state.modelsRefreshing = false;
+    renderTopbar();
+    renderComposerMeta();
+    if (state.modelPopoverOpen) renderModelPopover();
+  }
 }
 
 function renderModelPopover() {
@@ -4424,22 +5112,26 @@ function renderModelPopover() {
   const regularModels = models.filter((m) => !orchModels.includes(m));
   const isOrchSelected = orchModels.some((m) => m.value === modelVal);
 
-  // Place Orchestrator right after Gemini 4 family and before Claude family
+  // Place Orchestrator right after Gemini family and before Claude/other family
   const geminiModels = regularModels.filter((m) => /gemini/i.test(m.value));
   const otherModels = regularModels.filter((m) => !/gemini/i.test(m.value));
 
   const renderRegularRow = (m) => {
     const isSel = m.value === modelVal;
     const allowed = getAllowedThoughtLevels(m.value, thoughtOpt);
+    const quotaHtml = getModelQuotaBadgeHtml(m);
     return `
       <div class="model-pop-group ${isSel ? 'selected' : ''}">
         <button type="button" class="model-pop-row ${isSel ? 'active' : ''}" data-pick-model="${escapeHtml(m.value)}">
           <span class="model-pop-name">${escapeHtml(m.name)}</span>
-          ${isSel ? ico('check', 'ico-xs') : ''}
+          <span class="model-pop-right">
+            ${quotaHtml}
+            ${isSel ? ico('check', 'ico-xs') : ''}
+          </span>
         </button>
         ${isSel && allowed.length ? `
-          <div class="thought-sub-tier" role="group" aria-label="思考强度">
-            <span class="thought-sub-label">${ico('brain', 'ico-xs')}<span>思考强度</span></span>
+          <div class="thought-sub-tier" role="group" aria-label="思考深度">
+            <span class="thought-sub-label">${ico('brain', 'ico-xs')}<span>思考深度</span></span>
             <div class="thought-pills">
               ${allowed.map((t) => `
                 <button type="button" class="thought-pill ${t.value === thoughtVal ? 'active' : ''}" data-pick-thought="${escapeHtml(t.value)}">${escapeHtml(t.name)}</button>
@@ -4451,11 +5143,15 @@ function renderModelPopover() {
     `;
   };
 
+  const orchQuotaHtml = orchModels.length ? getModelQuotaBadgeHtml(orchModels[0]) : '';
   const orchRowHtml = orchModels.length ? `
     <div class="model-pop-group ${isOrchSelected ? 'selected' : ''}">
       <button type="button" class="model-pop-row ${isOrchSelected ? 'active' : ''}" data-pick-model="${escapeHtml(isOrchSelected ? modelVal : orchModels[0].value)}">
         <span class="model-pop-name">Orchestrator</span>
-        ${isOrchSelected ? ico('check', 'ico-xs') : ''}
+        <span class="model-pop-right">
+          ${orchQuotaHtml}
+          ${isOrchSelected ? ico('check', 'ico-xs') : ''}
+        </span>
       </button>
       ${isOrchSelected ? `
         <div class="thought-sub-tier" role="group" aria-label="编排引擎">
@@ -4477,8 +5173,11 @@ function renderModelPopover() {
   pop.classList.remove('hidden');
   pop.innerHTML = `
     <div class="model-pop-head">
-      <span>选择模型与思考强度</span>
-      <span class="model-pop-hint">实时对齐桌面端</span>
+      <span>选择模型与思考深度</span>
+      <button type="button" class="btn btn-ghost btn-xs model-refresh-btn ${state.modelsRefreshing ? 'is-spinning' : ''}" data-refresh-models="1" ${state.modelsRefreshing ? 'disabled' : ''} title="实时探测最新模型列表与配额">
+        ${ico('refresh', 'ico-xs')}
+        <span>${state.modelsRefreshing ? '刷新中...' : '刷新模型'}</span>
+      </button>
     </div>
     <div class="model-pop-list">
       ${geminiModels.map(renderRegularRow).join('')}
@@ -4486,7 +5185,7 @@ function renderModelPopover() {
       ${otherModels.map(renderRegularRow).join('')}
     </div>
     <div class="model-pop-foot">
-      <span class="model-pop-hint">${isAlreadyDefault ? '已是新建会话默认配置' : '当前切换仅作用于本会话'}</span>
+      <span class="model-pop-hint">${isAlreadyDefault ? '已是新建会话默认配置' : '当前切换即时生效'}</span>
       ${!isAlreadyDefault ? `<button type="button" class="btn btn-ghost btn-xs" data-save-default-model="1">设为新建默认</button>` : ''}
     </div>
   `;
@@ -5088,7 +5787,18 @@ async function sendBtwQuestion(question) {
   }
 }
 
+function sanitizeAttachmentForWire(att) {
+  if (!att || typeof att !== 'object') return att;
+  const { base64: _dropBase64, ...rest } = att;
+  return rest;
+}
+
+function sanitizeAttachmentsForWire(atts = []) {
+  return Array.isArray(atts) ? atts.map(sanitizeAttachmentForWire).filter(Boolean) : [];
+}
+
 async function dispatchMessagePayload({ text, atts = [], interrupt = false }) {
+  const wireAtts = sanitizeAttachmentsForWire(atts);
   // Case 0: New Task Draft -> Smart Auto-Routed Desktop Native Creation or Local Engine
   if (state.activeKind === 'draft' && state.newDraft) {
     const draft = { ...state.newDraft };
@@ -5107,7 +5817,7 @@ async function dispatchMessagePayload({ text, atts = [], interrupt = false }) {
             projectId: draft.matchedProjectId || draft.projectId || '',
             model: ms.modelVal || state.config?.defaultModel || 'pro',
             thoughtLevel: ms.thoughtVal || state.config?.defaultThoughtLevel || '',
-            attachments: atts,
+            attachments: wireAtts,
           }),
         });
         hideToast();
@@ -5166,7 +5876,7 @@ async function dispatchMessagePayload({ text, atts = [], interrupt = false }) {
             projectId: origDesk.projectId || '',
             cwd: origDesk.workspacePath || '',
             fromConversationId: origDesk.id,
-            attachments: atts,
+            attachments: wireAtts,
           }),
         });
         sfx.success();
@@ -5208,7 +5918,7 @@ async function dispatchMessagePayload({ text, atts = [], interrupt = false }) {
         body: JSON.stringify({
           cwd: targetCwd,
           followUp: text,
-          attachments: atts,
+          attachments: wireAtts,
           autoSend: true,
           interrupt,
           modelId: state.pendingModelId || undefined,
@@ -5265,7 +5975,7 @@ async function dispatchMessagePayload({ text, atts = [], interrupt = false }) {
             projectId: pred.matchedProjectId || '',
             model: ms.modelVal || state.config?.defaultModel || 'pro',
             thoughtLevel: ms.thoughtVal || state.config?.defaultThoughtLevel || '',
-            attachments: atts,
+            attachments: wireAtts,
           }),
         });
         if (res?.ok && res?.id) {
@@ -5300,7 +6010,7 @@ async function dispatchMessagePayload({ text, atts = [], interrupt = false }) {
   try {
     const res = await api(`/api/sessions/${encodeURIComponent(origSess.id)}/prompt`, {
       method: 'POST',
-      body: JSON.stringify({ text, attachments: atts, interrupt }),
+      body: JSON.stringify({ text, attachments: wireAtts, interrupt }),
     });
     markSessionRunning(origSess.id);
     if (res?.item) {
@@ -5448,7 +6158,7 @@ async function handleFilesPicked(fileList) {
           base64,
         }),
       });
-      state.attachments.push(res.attachment);
+      state.attachments.push(sanitizeAttachmentForWire(res.attachment));
       renderAttachStrip();
     } catch (err) {
       showToast(`上传失败: ${err?.message || '读取或上传失败'}`, 3500);
@@ -6498,26 +7208,42 @@ function syncTopOverlayFlag() {
   document.body.classList.toggle('has-top-overlay', Boolean(modalVis || lbVis));
 }
 
-// --- Lightbox ---
+// --- Full-Gesture Image Lightbox (powered by shared local-link-runtime controller) ---
+let lightboxCtrl = null;
+function ensureLightboxController() {
+  if (!lightboxCtrl) {
+    lightboxCtrl = createImageLightboxController({
+      overlay: $('lightboxOverlay'),
+      stage: $('lightboxStage'),
+      img: $('lightboxImg'),
+      downloadEl: $('lightboxDownload'),
+      closeEl: $('lightboxClose'),
+      zoomInEl: $('lightboxZoomIn'),
+      zoomOutEl: $('lightboxZoomOut'),
+      zoomResetEl: $('lightboxZoomReset'),
+      zoomReadoutEl: $('lightboxZoomReadout'),
+      onOpen: () => {
+        syncTopOverlayFlag();
+        SpireUIStack.push('lightbox', closeLightbox);
+        sfx.modalOpen();
+      },
+      onClose: () => {
+        syncTopOverlayFlag();
+        SpireUIStack.pop('lightbox');
+        sfx.modalClose();
+      },
+      onToggleFeedback: (zoomed) => sfx.toggle(Boolean(zoomed)),
+    });
+  }
+  return lightboxCtrl;
+}
+
 function openLightbox(src) {
-  const img = $('lightboxImg');
-  img.src = src;
-  img.style.transform = 'scale(1)';
-  img.dataset.zoomed = '0';
-  $('lightboxDownload').href = src;
-  $('lightboxOverlay').classList.remove('hidden');
-  syncTopOverlayFlag();
-  SpireUIStack.push('lightbox', closeLightbox);
-  sfx.modalOpen();
+  ensureLightboxController().open(src);
 }
 
 function closeLightbox() {
-  if ($('lightboxOverlay').classList.contains('hidden')) return;
-  $('lightboxOverlay').classList.add('hidden');
-  $('lightboxImg').removeAttribute('src');
-  syncTopOverlayFlag();
-  SpireUIStack.pop('lightbox');
-  sfx.modalClose();
+  ensureLightboxController().close();
 }
 
 // --- Modals ---
@@ -7051,62 +7777,115 @@ function openArchiveConfirmModal(targetObj, annUrl, reloadLists) {
 }
 
 function openActiveTasksModal() {
+  const now = Date.now();
   const all = buildUnifiedConversations().filter((c) => !c.archived);
-  const currentConv = all.find((c) => isCurrentConv(c)) || null;
-  const others = all
-    .filter((c) => !isCurrentConv(c) && getConvAttention(c) !== 'idle')
+  const byTimeDesc = (a, b) => getConvActivityMs(b) - getConvActivityMs(a);
+
+  const needAction = all
+    .filter((c) => {
+      const att = getConvAttention(c);
+      return att === 'awaiting_permission' || att === 'awaiting_confirm';
+    })
     .sort((a, b) => {
       const pa = ATTENTION_META[getConvAttention(a)].priority;
       const pb = ATTENTION_META[getConvAttention(b)].priority;
       if (pa !== pb) return pa - pb;
-      return (Date.parse(b.lastActivityAt || b.updatedAt || 0) || 0) - (Date.parse(a.lastActivityAt || a.updatedAt || 0) || 0);
+      return byTimeDesc(a, b);
     });
 
-  const renderTaskRow = (c, isCurrent = false) => {
-    const att = getConvAttention(c);
-    const meta = ATTENTION_META[att];
+  const runningList = all
+    .filter((c) => getConvAttention(c) === 'running')
+    .sort(byTimeDesc);
+
+  const recentDoneList = all
+    .filter((c) => isConvRecentlyFinishedUnread(c, now))
+    .sort((a, b) => getConvFinishedMs(b) - getConvFinishedMs(a));
+
+  const renderTaskRow = (c, mode = 'active') => {
+    const isCur = isCurrentConv(c);
+    const att = mode === 'recent_done' ? 'recent_done' : getConvAttention(c);
+    const meta = ATTENTION_META[att] || ATTENTION_META.idle;
     const jumpAttr = c._kind === 'lan'
       ? `data-jump-lan="${escapeHtml(c.id)}" data-cwd="${escapeHtml(c.cwd || '')}"`
       : `data-jump-desk="${escapeHtml(c.id)}"`;
     const subParts = [c.projectName || ''];
     if (c.hasSwarm) subParts.push('Swarm');
     const subText = subParts.filter(Boolean).join(' · ') || '会话';
+    const timeDisplay = mode === 'recent_done'
+      ? `${relTime(new Date(getConvFinishedMs(c)).toISOString())}完成`
+      : relTime(c.lastActivityAt || c.updatedAt);
     return `
-      <button type="button" class="session-item task-modal-row ${isCurrent ? 'active is-current' : ''}" ${jumpAttr}>
+      <button type="button" class="session-item task-modal-row ${isCur ? 'active is-current' : ''} ${mode === 'recent_done' ? 'is-recent-done' : ''}" ${jumpAttr}>
         <div class="session-item-top">
           <span class="dot ${meta.dotCls}"></span>
           <span class="session-item-title">${escapeHtml(c.title)}</span>
-          ${isCurrent ? '<span class="session-current-tag">当前</span>' : ''}
+          ${isCur ? '<span class="session-current-tag">当前</span>' : ''}
           <span class="session-state-tag ${att}">${meta.label}</span>
         </div>
         <div class="session-item-meta">
           <span>${escapeHtml(subText)}</span>
-          <span>${relTime(c.lastActivityAt || c.updatedAt)}</span>
+          <span>${escapeHtml(timeDisplay)}</span>
         </div>
       </button>
     `;
   };
 
-  const ordered = [];
-  if (currentConv) ordered.push(renderTaskRow(currentConv, true));
-  for (const c of others) ordered.push(renderTaskRow(c, false));
-
-  const activeTotal = all.filter((c) => getConvAttention(c) !== 'idle').length;
-  openModal('进行中与待处理会话', `
-    ${ordered.length ? `
-      <div class="card-block">
-        <div class="row-between">
-          <strong style="font-size:13px;">状态总览（当前会话置顶 · 共 ${activeTotal} 个进行中/待处理）</strong>
+  const sections = [];
+  if (needAction.length) {
+    sections.push(`
+      <div class="card-block task-group-block is-need-action">
+        <div class="row-between task-group-head">
+          <span class="task-group-title"><span class="dot awaiting_permission"></span><strong>需我处理（待审批 / 待确认）</strong></span>
+          <span class="task-group-count">${needAction.length}</span>
         </div>
-        ${ordered.join('')}
+        ${needAction.map((c) => renderTaskRow(c, 'active')).join('')}
       </div>
-    ` : '<div style="color:var(--text-muted);font-size:13.5px;">当前所有会话均处于空闲状态。</div>'}
-  `);
-  $('modalBody').querySelectorAll('[data-jump-desk]').forEach((b) => {
-    b.onclick = () => { closeModal(); openDesktopConversation(b.dataset.jumpDesk); };
-  });
-  $('modalBody').querySelectorAll('[data-jump-lan]').forEach((b) => {
-    b.onclick = () => { closeModal(); openLanSession(b.dataset.jumpLan, b.dataset.cwd); };
+    `);
+  }
+  if (runningList.length) {
+    sections.push(`
+      <div class="card-block task-group-block is-running">
+        <div class="row-between task-group-head">
+          <span class="task-group-title"><span class="dot running"></span><strong>运行中</strong></span>
+          <span class="task-group-count">${runningList.length}</span>
+        </div>
+        ${runningList.map((c) => renderTaskRow(c, 'active')).join('')}
+      </div>
+    `);
+  }
+  if (recentDoneList.length) {
+    sections.push(`
+      <div class="card-block task-group-block is-recent-done">
+        <div class="row-between task-group-head">
+          <span class="task-group-title"><span class="dot recent_done"></span><strong>刚刚完成（30 分钟内未读）</strong></span>
+          <div class="task-group-actions">
+            <span class="task-group-count">${recentDoneList.length}</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="clearRecentDoneBtn">${ico('check', 'ico-xs')}<span>清空已完成</span></button>
+          </div>
+        </div>
+        ${recentDoneList.map((c) => renderTaskRow(c, 'recent_done')).join('')}
+      </div>
+    `);
+  }
+
+  openModal('任务状态看板', `
+    ${sections.length
+      ? `<div class="task-modal-groups">${sections.join('')}</div>`
+      : '<div style="color:var(--text-muted);font-size:13.5px;padding:12px 4px;">当前没有待处理、运行中或 30 分钟内刚完成的未读会话。</div>'
+    }
+  `, (body) => {
+    body.querySelector('#clearRecentDoneBtn')?.addEventListener('click', () => {
+      sfx.tap();
+      clearAllRecentDone();
+      showToast('已清空「刚刚完成」未读提示', 1800);
+      openActiveTasksModal();
+    });
+    body.querySelectorAll('[data-jump-desk]').forEach((b) => {
+      b.onclick = () => { closeModal(); openDesktopConversation(b.dataset.jumpDesk); };
+    });
+    body.querySelectorAll('[data-jump-lan]').forEach((b) => {
+      b.onclick = () => { closeModal(); openLanSession(b.dataset.jumpLan, b.dataset.cwd); };
+    });
   });
 }
 
@@ -7440,7 +8219,10 @@ async function openSettingsModal() {
 
   openModal('设置、外观、音效与安全', `
     <div class="card-block">
-      <strong style="font-size:13.5px;display:inline-flex;align-items:center;gap:6px;">${ico('globe', 'ico-sm')}<span>网络连接与本地链接路由（内网 / NAS / 外网）</span></strong>
+      <div class="row-between" style="gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:13.5px;display:inline-flex;align-items:center;gap:6px;">${ico('globe', 'ico-sm')}<span>网络连接与本地链接路由（内网 / NAS / 外网）</span></strong>
+        <button type="button" id="openIosPairQrTopBtn" class="btn btn-primary btn-xs" style="display:inline-flex;align-items:center;gap:5px;">${ico('qrCode', 'ico-xs')}<span>iOS 扫码配对</span></button>
+      </div>
       ${renderNetworkSettingsSectionHtml()}
     </div>
     <div class="card-block">
@@ -7579,9 +8361,9 @@ async function openSettingsModal() {
       ` : ''}
       ${thoughts.length ? `
         <div class="field">
-          <label>默认思考强度（模型下一级）</label>
-          <div class="seg-tabs seg-4" data-sliding-tabs="1" id="setDefaultThoughtTabs">
-            ${thoughts.map((t) => `<button type="button" class="seg-tab ${t.value === (c.defaultThoughtLevel || '') ? 'active' : ''}" data-def-thought="${escapeHtml(t.value)}">${escapeHtml(t.name)}</button>`).join('')}
+          <label>默认思考深度（模型下一级）</label>
+          <div class="choice-pill-grid" id="setDefaultThoughtTabs" role="radiogroup" aria-label="默认思考深度">
+            ${thoughts.map((t) => `<button type="button" class="choice-pill ${t.value === (c.defaultThoughtLevel || '') ? 'active' : ''}" data-def-thought="${escapeHtml(t.value)}" aria-checked="${t.value === (c.defaultThoughtLevel || '') ? 'true' : 'false'}">${escapeHtml(t.name)}</button>`).join('')}
           </div>
         </div>
       ` : ''}
@@ -7602,8 +8384,11 @@ async function openSettingsModal() {
     </div>
 
     <div class="card-block">
-      <strong style="font-size:13.5px;display:inline-flex;align-items:center;gap:6px;">${ico('globe', 'ico-sm')}<span>iPhone / iPad 访问地址</span></strong>
-      <div style="font-size:12.5px;color:var(--text-muted)">Safari 打开后点「分享 -> 添加到主屏幕」即可获独立全屏 PWA 体验。</div>
+      <div class="row-between" style="gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:13.5px;display:inline-flex;align-items:center;gap:6px;">${ico('globe', 'ico-sm')}<span>iPhone / iPad 访问地址</span></strong>
+        <button type="button" id="openIosPairQrBtn" class="btn btn-ghost btn-xs" style="display:inline-flex;align-items:center;gap:5px;">${ico('qrCode', 'ico-xs')}<span>AWiOS 扫码配对</span></button>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-muted)">AWiOS 原生客户端可直接点右上角扫码一键配对（免输地址与口令）；Safari 打开后亦可添加到主屏幕。</div>
       ${allUrls.map((u) => `
         <div class="row-between" style="font-size:13px;">
           <span>${escapeHtml(u.label)}</span>
@@ -7887,12 +8672,13 @@ async function openSettingsModal() {
       state.config = res.config;
       state.pendingThoughtLevel = val;
       $('setDefaultThoughtTabs').querySelectorAll('[data-def-thought]').forEach((el) => {
-        el.classList.toggle('active', el.dataset.defThought === val);
+        const hit = el.dataset.defThought === val;
+        el.classList.toggle('active', hit);
+        el.setAttribute('aria-checked', hit ? 'true' : 'false');
       });
       sfx.tap();
-      syncSlidingTabs($('modalBody'));
       renderComposerMeta();
-      showToast('已保存默认思考强度');
+      showToast('已保存默认思考深度');
     } catch (err) {
       sfx.error();
       showToast(err?.message || '保存思考强度失败', 3200);
@@ -7974,6 +8760,103 @@ async function openSettingsModal() {
       showToast(err?.message || '退出登录失败', 3200);
     }
   };
+
+  const handleOpenPairQr = () => {
+    sfx.tap();
+    openMobilePairQrModal({ fromSettings: true });
+  };
+  if ($('openIosPairQrTopBtn')) $('openIosPairQrTopBtn').onclick = handleOpenPairQr;
+  if ($('openIosPairQrBtn')) $('openIosPairQrBtn').onclick = handleOpenPairQr;
+}
+
+async function openMobilePairQrModal({ fromSettings = true } = {}) {
+  openModal('iOS 扫码一键配对（AWiOS）', `
+    <div class="card-block" style="align-items:center;text-align:center;padding:18px 14px;">
+      <div style="font-size:13px;color:var(--text-muted);">正在本机生成安全配对二维码...</div>
+    </div>
+  `);
+  try {
+    const res = await api('/api/mobile/pair-qr');
+    const p = res.payload || res;
+    const compactPayload = {
+      schema: 'aw-pair/v1',
+      service: 'antigravity-lan',
+      name: p.name || 'Mac · AW',
+      lanUrl: p.lanUrl || '',
+      tailscaleUrl: p.tailscaleUrl || '',
+      token: p.token || '',
+    };
+    const qrJson = JSON.stringify(compactPayload);
+    const svgHtml = renderQrSvg(qrJson, { margin: 3, pixelSize: 228 });
+
+    openModal('iOS 扫码一键配对（AWiOS）', `
+      <div class="card-block" style="display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;">
+        <div style="padding:10px;background:#ffffff;border-radius:16px;box-shadow:0 6px 24px rgba(0,0,0,0.22);line-height:0;">
+          ${svgHtml}
+        </div>
+        <div style="font-size:13.5px;font-weight:600;">${escapeHtml(compactPayload.name)}</div>
+        <div style="font-size:12px;color:var(--text-muted);max-width:340px;line-height:1.5;">
+          打开 iPhone / iPad 上的 <strong>AWiOS</strong>，在配对页或「设置 -> 扫码重新配对」对准上方二维码，即可自动写入 Wi-Fi + Tailscale 双地址与独立设备令牌（零明文口令暴露，纯本机离线渲染）。
+        </div>
+      </div>
+
+      <div class="card-block" style="gap:8px;">
+        <div class="row-between" style="font-size:12.5px;">
+          <span style="color:var(--text-muted);">局域网 Wi-Fi</span>
+          <code>${escapeHtml(compactPayload.lanUrl || '未检测到')}</code>
+        </div>
+        <div class="row-between" style="font-size:12.5px;">
+          <span style="color:var(--text-muted);">Tailscale 专网</span>
+          <code>${escapeHtml(compactPayload.tailscaleUrl || '未检测到')}</code>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" id="copyPairQrJsonBtn" class="btn btn-primary" style="flex:1;display:inline-flex;align-items:center;justify-content:center;gap:6px;">
+          ${ico('copy', 'ico-xs')}<span>复制配对 JSON</span>
+        </button>
+        <button type="button" id="refreshPairQrBtn" class="btn btn-ghost" style="display:inline-flex;align-items:center;gap:5px;">
+          ${ico('refresh', 'ico-xs')}<span>刷新</span>
+        </button>
+        ${fromSettings ? `<button type="button" id="backToSettingsFromQrBtn" class="btn btn-ghost">返回设置</button>` : ''}
+      </div>
+    `);
+
+    if ($('copyPairQrJsonBtn')) {
+      $('copyPairQrJsonBtn').onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(qrJson);
+          sfx.success();
+          showToast('配对 JSON 已复制（可在模拟器或无相机设备一键粘贴导入）');
+        } catch {
+          showToast('复制失败，请检查浏览器剪贴板权限', 3000);
+        }
+      };
+    }
+    if ($('refreshPairQrBtn')) {
+      $('refreshPairQrBtn').onclick = () => {
+        sfx.tap();
+        openMobilePairQrModal({ fromSettings });
+      };
+    }
+    if ($('backToSettingsFromQrBtn')) {
+      $('backToSettingsFromQrBtn').onclick = () => {
+        sfx.tap();
+        openSettingsModal();
+      };
+    }
+  } catch (err) {
+    sfx.error();
+    openModal('iOS 扫码一键配对（AWiOS）', `
+      <div class="card-block" style="gap:10px;">
+        <div style="color:var(--danger, #f87171);font-size:13px;">获取配对信息失败：${escapeHtml(err?.message || '未知错误')}</div>
+        ${fromSettings ? `<button type="button" id="backToSettingsErrBtn" class="btn btn-ghost">返回设置</button>` : ''}
+      </div>
+    `);
+    if ($('backToSettingsErrBtn')) {
+      $('backToSettingsErrBtn').onclick = () => openSettingsModal();
+    }
+  }
 }
 
 // --- Mobile Drawers & Sidebar Active Focus ---
@@ -8046,17 +8929,7 @@ function wireEvents() {
   $('mobileBackdrop').onclick = () => { sfx.modalClose(); closeMobileDrawers(); };
   $('modalCloseBtn').onclick = closeModal;
   $('modalOverlay').addEventListener('click', (e) => { if (e.target === $('modalOverlay')) closeModal(); });
-  $('lightboxClose').onclick = closeLightbox;
-  $('lightboxOverlay').addEventListener('click', (e) => {
-    if (e.target === $('lightboxOverlay')) closeLightbox();
-  });
-  $('lightboxImg').addEventListener('click', () => {
-    const img = $('lightboxImg');
-    const z = img.dataset.zoomed === '1';
-    img.dataset.zoomed = z ? '0' : '1';
-    img.style.transform = z ? 'scale(1)' : 'scale(2)';
-    sfx.toggle(!z);
-  });
+  ensureLightboxController();
 
   let searchTimer = null;
   $('sidebarSearch').addEventListener('input', (e) => {
@@ -8243,10 +9116,16 @@ function wireEvents() {
   });
   $('openSettingsBtn').onclick = () => openSettingsModal();
   $('sidebarNetPill')?.addEventListener('click', () => { sfx.tap(); openSettingsModal(); });
-  $('peerSwitchPill')?.addEventListener('click', () => {
+  $('peerSwitcherBar')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-peer-id]');
+    if (!btn || btn.classList.contains('is-self')) return;
+    const pid = btn.dataset.peerId;
+    const list = Array.isArray(state.peersStatus?.peers) ? state.peersStatus.peers : [];
+    const target = list.find((p) => p.id === pid) || (pid === 'codex' ? state.peerStatus?.peer : null);
+    if (!target) return;
     sfx.tap();
     const cwd = getActiveWorkspaceForWorkbench();
-    openExternalPeerUrl(buildPeerUrl({ cwd }));
+    openExternalPeerUrl(buildPeerUrl({ cwd, targetPeer: target }));
   });
   $('handoffBanner')?.addEventListener('click', (e) => {
     const backBtn = e.target.closest('#handoffBacklinkBtn');
@@ -8520,6 +9399,36 @@ function wireEvents() {
     const routeToggleBtn = e.target.closest('[data-toggle-draft-route]');
     if (routeToggleBtn) {
       toggleDraftRouteTarget();
+      return;
+    }
+    const retestBridgeBtn = e.target.closest('[data-retest-desktop-bridge]');
+    if (retestBridgeBtn && state.activeKind === 'draft' && state.newDraft) {
+      sfx.tap();
+      retestBridgeBtn.disabled = true;
+      try {
+        const st = await api('/api/desktop/bridge/reconnect', { method: 'POST' }).catch(() => api('/api/desktop/bridge/status?force=1'));
+        state.desktopBridge = st || state.desktopBridge;
+        state.bridgeOnline = Boolean(st?.online);
+        const d = state.newDraft;
+        const qs = new URLSearchParams({ cwd: d.cwd || '', projectId: d.projectId || '', preferred: state.newSessionRoute || 'auto' });
+        const info = await api(`/api/new-session/route?${qs.toString()}`).catch(() => null);
+        if (state.activeKind === 'draft' && state.newDraft === d) {
+          d.bridgeOnline = Boolean(info?.bridgeOnline ?? state.bridgeOnline);
+          if (info && !d.manualOverride) {
+            d.target = info.target === 'desktop' ? 'desktop' : 'lan';
+            d.reason = info.reason || '';
+            d.reasonLabel = info.reasonLabel || d.reasonLabel;
+            d.matchedProjectId = info.matchedProjectId || d.matchedProjectId;
+            d.matchedProjectName = info.matchedProjectName || d.matchedProjectName;
+          }
+          renderTopbar();
+          renderChat(false);
+          renderComposerMeta();
+        }
+        showToast(state.bridgeOnline ? '桌面端已连上，新建任务将自动双端同步' : (st?.reason || '桌面端仍处于离线状态'), 2400);
+      } finally {
+        retestBridgeBtn.disabled = false;
+      }
       return;
     }
     const loadMoreBtn = e.target.closest('[data-load-earlier]');
@@ -8867,6 +9776,12 @@ function wireEvents() {
 
   $('modelPopover').addEventListener('click', async (e) => {
     e.stopPropagation();
+    const refreshModels = e.target.closest('[data-refresh-models]');
+    if (refreshModels) {
+      sfx.tap();
+      await refreshModelsAndQuota();
+      return;
+    }
     const saveDef = e.target.closest('[data-save-default-model]');
     if (saveDef) {
       const ms = getEffectiveModelState();
@@ -8888,43 +9803,139 @@ function wireEvents() {
     if (pickModel) {
       const val = pickModel.dataset.pickModel;
       sfx.tap();
-      state.pendingModelId = val;
+      const prevModel = state.pendingModelId;
+      const prevThought = state.pendingThoughtLevel;
       const writable = getActiveWritableSession();
+      const prevWritableModel = writable?.modelId;
+      const prevWritableThought = writable?.thoughtLevel;
+      const prevWritableEffective = writable?.effectiveModelId;
+      const wmo = Array.isArray(writable?.configOptions) ? writable.configOptions.find((o) => o.id === 'model') : null;
+      const wto = Array.isArray(writable?.configOptions) ? writable.configOptions.find((o) => o.id === 'thought_level') : null;
+      const prevWmoVal = wmo?.currentValue;
+      const prevWtoVal = wto?.currentValue;
+      const kmo = (state.knownConfigOptions || []).find((o) => o.id === 'model');
+      const kto = (state.knownConfigOptions || []).find((o) => o.id === 'thought_level');
+      const prevKmoVal = kmo?.currentValue;
+      const prevKtoVal = kto?.currentValue;
+
+      // Compute valid thought level for the newly picked model
+      const allowedForNext = getAllowedThoughtLevels(val, wto || kto);
+      const curTh = writable?.thoughtLevel || state.pendingThoughtLevel || state.config?.defaultThoughtLevel || '';
+      const nextTh = allowedForNext.length === 0
+        ? ''
+        : (allowedForNext.some((t) => t.value === curTh) ? curTh : (allowedForNext.find((t) => t.value === 'high')?.value || allowedForNext[0].value));
+
+      // Optimistically update ALL local state (including effectiveModelId) so topbar & popover never lag or snap back
+      state.pendingModelId = val;
+      if (nextTh) state.pendingThoughtLevel = nextTh;
+      if (writable) {
+        writable.modelId = val;
+        writable.thoughtLevel = nextTh;
+        writable.effectiveModelId = buildEffectiveModelIdLocal(val, nextTh);
+        if (wmo) wmo.currentValue = val;
+        if (wto) wto.currentValue = nextTh;
+      }
+      if (kmo) kmo.currentValue = val;
+      if (kto && nextTh) kto.currentValue = nextTh;
+      renderTopbar();
+      renderComposerMeta();
+      renderModelPopover();
+
       if (writable) {
         const res = await api(`/api/sessions/${encodeURIComponent(writable.id)}/config`, {
           method: 'POST',
           body: JSON.stringify({ configId: 'model', value: val }),
         }).catch((err) => { showToast(err.message); return null; });
-        if (res?.configOptions) {
-          writable.configOptions = res.configOptions;
-          state.knownConfigOptions = res.configOptions;
+        if (res && res.ok !== false && (res.configOptions || res.modelId)) {
+          if (res.configOptions) {
+            writable.configOptions = res.configOptions;
+            mergeKnownConfigOptions(res.configOptions);
+          }
+          const serverModel = res.modelId || res.configOptions?.find((o) => o.id === 'model')?.currentValue;
+          if (serverModel) {
+            writable.modelId = serverModel;
+            state.pendingModelId = serverModel;
+          }
+          const serverThought = res.thoughtLevel ?? res.configOptions?.find((o) => o.id === 'thought_level')?.currentValue;
+          if (serverThought !== undefined) {
+            writable.thoughtLevel = serverThought;
+            if (serverThought) state.pendingThoughtLevel = serverThought;
+          }
+          writable.effectiveModelId = res.effectiveModelId || buildEffectiveModelIdLocal(writable.modelId, writable.thoughtLevel);
+        } else {
+          // Full rollback on network error OR { ok: false }
+          state.pendingModelId = prevModel;
+          state.pendingThoughtLevel = prevThought;
+          writable.modelId = prevWritableModel;
+          writable.thoughtLevel = prevWritableThought;
+          writable.effectiveModelId = prevWritableEffective;
+          if (wmo) wmo.currentValue = prevWmoVal;
+          if (wto) wto.currentValue = prevWtoVal;
+          if (kmo) kmo.currentValue = prevKmoVal;
+          if (kto) kto.currentValue = prevKtoVal;
+          if (res?.error) showToast(res.error, 2600);
         }
+        renderTopbar();
+        renderComposerMeta();
+        if (state.modelPopoverOpen) renderModelPopover();
       }
-      renderTopbar();
-      renderComposerMeta();
-      renderModelPopover();
       return;
     }
     const pickThought = e.target.closest('[data-pick-thought]');
     if (pickThought) {
       const val = pickThought.dataset.pickThought;
+      const labelTxt = pickThought.textContent;
       sfx.command();
-      state.pendingThoughtLevel = val;
+      const prevThought = state.pendingThoughtLevel;
       const writable = getActiveWritableSession();
+      const prevWritableThought = writable?.thoughtLevel;
+      const prevWritableEffective = writable?.effectiveModelId;
+      const wto = Array.isArray(writable?.configOptions) ? writable.configOptions.find((o) => o.id === 'thought_level') : null;
+      const prevWtoVal = wto?.currentValue;
+      const kto = (state.knownConfigOptions || []).find((o) => o.id === 'thought_level');
+      const prevKtoVal = kto?.currentValue;
+
+      // Optimistic local update (including effectiveModelId) to eliminate snap-back
+      state.pendingThoughtLevel = val;
+      if (writable) {
+        writable.thoughtLevel = val;
+        writable.effectiveModelId = buildEffectiveModelIdLocal(writable.modelId || state.pendingModelId, val);
+        if (wto) wto.currentValue = val;
+      }
+      if (kto) kto.currentValue = val;
+      renderTopbar();
+      renderComposerMeta();
+      hideModelPopover();
+      showToast(`思考深度已切至 ${labelTxt}`, 1400);
+
       if (writable) {
         const res = await api(`/api/sessions/${encodeURIComponent(writable.id)}/config`, {
           method: 'POST',
           body: JSON.stringify({ configId: 'thought_level', value: val }),
         }).catch((err) => { showToast(err.message); return null; });
-        if (res?.configOptions) {
-          writable.configOptions = res.configOptions;
-          state.knownConfigOptions = res.configOptions;
+        if (res && res.ok !== false && (res.configOptions || res.thoughtLevel)) {
+          if (res.configOptions) {
+            writable.configOptions = res.configOptions;
+            mergeKnownConfigOptions(res.configOptions);
+          }
+          const serverThought = res.thoughtLevel || res.configOptions?.find((o) => o.id === 'thought_level')?.currentValue;
+          if (serverThought) {
+            writable.thoughtLevel = serverThought;
+            state.pendingThoughtLevel = serverThought;
+          }
+          writable.effectiveModelId = res.effectiveModelId || buildEffectiveModelIdLocal(writable.modelId, writable.thoughtLevel);
+        } else {
+          // Full rollback on network error OR { ok: false }
+          state.pendingThoughtLevel = prevThought;
+          writable.thoughtLevel = prevWritableThought;
+          writable.effectiveModelId = prevWritableEffective;
+          if (wto) wto.currentValue = prevWtoVal;
+          if (kto) kto.currentValue = prevKtoVal;
+          if (res?.error) showToast(res.error, 2600);
         }
+        renderTopbar();
+        renderComposerMeta();
       }
-      renderTopbar();
-      renderComposerMeta();
-      hideModelPopover();
-      showToast(`思考强度已切至 ${pickThought.textContent}`, 1400);
     }
   });
 

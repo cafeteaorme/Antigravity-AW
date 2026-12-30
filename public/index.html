@@ -52,7 +52,7 @@
               <span class="brand-title">Antigravity AW</span>
               <span id="brandNewBadge" class="brand-new-badge hidden" aria-hidden="true">NEW</span>
             </button>
-            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.14.0</button>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v2.15.2</button>
           </div>
           <div class="brand-right-actions">
             <button id="dispatchDesktopBtn" type="button" class="icon-btn sidebar-compact-btn hidden" title="向桌面端派单"></button>
@@ -74,10 +74,10 @@
           </div>
           <div id="sidebarSortControl" class="sort-pill-wrap">
             <button id="sidebarSortBtn" type="button" class="sort-pill-btn" aria-haspopup="listbox" aria-expanded="false" title="切换会话排序方式">
-              <span id="sidebarSortLabel">置顶 + 活跃优先</span>
+              <span id="sidebarSortLabel">智能活跃（推荐）</span>
             </button>
             <div id="sidebarSortMenu" class="sort-popover hidden" role="listbox" aria-label="会话排序方式">
-              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="active_pinned_updated">置顶 + 活跃优先</button>
+              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="active_pinned_updated">智能活跃（推荐）</button>
               <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="pinned_updated">置顶 + 最近活动</button>
               <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="updated">纯最近活动</button>
             </div>
@@ -97,7 +97,7 @@
 
       <div class="sidebar-footer">
         <div id="quotaTipsPopover" class="quota-tips-popover hidden" role="dialog" aria-label="模型额度详情与重置时间"></div>
-        <button id="peerSwitchPill" type="button" class="peer-switch-pill hidden" title="切换到 Codex AW 工作台"></button>
+        <div id="peerSwitcherBar" class="peer-switcher-bar hidden" aria-label="三引擎工作台切换"></div>
         <div id="quotaMini" class="quota-mini" role="button" tabindex="0" aria-expanded="false" aria-controls="quotaTipsPopover" title="点击展开详细额度与重置时间">
           <div class="qm-loading">额度加载中...</div>
         </div>
@@ -250,13 +250,20 @@
     </div>
   </div>
 
-  <!-- Full-screen Image Lightbox -->
-  <div id="lightboxOverlay" class="lightbox-overlay hidden">
+  <!-- Full-screen Image Lightbox (GPU translate3d/scale + Trackpad/Touch/Keyboard) -->
+  <div id="lightboxOverlay" class="lightbox-overlay hidden" role="dialog" aria-modal="true" aria-label="图片预览">
     <div class="lightbox-bar">
+      <span id="lightboxZoomReadout" class="lightbox-zoom-pill">100%</span>
+      <button id="lightboxZoomOut" type="button" class="icon-btn" title="缩小 (-)" aria-label="缩小"></button>
+      <button id="lightboxZoomReset" type="button" class="icon-btn" title="重置缩放 (0)" aria-label="重置缩放"></button>
+      <button id="lightboxZoomIn" type="button" class="icon-btn" title="放大 (+)" aria-label="放大"></button>
       <a id="lightboxDownload" class="btn btn-ghost btn-sm" download>保存原图</a>
-      <button id="lightboxClose" class="icon-btn" title="关闭预览"></button>
+      <button id="lightboxClose" type="button" class="icon-btn" title="关闭预览 (Esc)" aria-label="关闭预览"></button>
     </div>
-    <img id="lightboxImg" alt="Preview" />
+    <div id="lightboxStage" class="lightbox-stage">
+      <img id="lightboxImg" alt="Preview" draggable="false" />
+    </div>
+    <div class="lightbox-hint">双指捏合 / +/- 缩放 · 放大后拖拽或双指全向平移 · 双击切换 · 0 还原</div>
   </div>
 
   <div id="toast" class="toast hidden"></div>

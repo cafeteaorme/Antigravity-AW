@@ -5,14 +5,31 @@
 // 3. GET /api/fs/browse/<path...>     — Path-preserving read-only static server (keeps HTML relative assets + HTTP Range 206)
 // 4. ALL /api/local-proxy/:port/*     — Loopback-only (127.0.0.1) safe HTTP reverse proxy with NAS subpath compatibility
 
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const MAX_INLINE_TEXT_BYTES = 512 * 1024;
 const MAX_PROXY_HTML_REWRITE_BYTES = 2 * 1024 * 1024;
 const PROXY_TIMEOUT_MS = 15000;
+
+const THUMB_MIN_DIM = 160;
+const THUMB_MAX_DIM = 1440;
+const THUMB_CACHE_MAX_FILES = 400;
+const THUMB_CACHE_EVICT_COUNT = 100;
+const THUMB_SIPS_TIMEOUT_MS = 15000;
+const DEFAULT_THUMB_CACHE_DIR = path.join(os.tmpdir(), 'aw-thumb-cache');
+const THUMB_IMAGE_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.heic', '.heif', '.tif', '.tiff',
+]);
+const inFlightThumbs = new Map();
+const pruningThumbDirs = new Set();
 
 const MIME_MAP = {
   '.html': 'text/html; charset=utf-8',
@@ -31,6 +48,10 @@ const MIME_MAP = {
   '.avif': 'image/avif',
   '.ico': 'image/x-icon',
   '.bmp': 'image/bmp',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
   '.pdf': 'application/pdf',
   '.mp4': 'video/mp4',
   '.m4v': 'video/mp4',
@@ -58,7 +79,7 @@ const MIME_MAP = {
   '.toml': 'text/plain; charset=utf-8',
 };
 
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.avif', '.ico', '.bmp']);
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.avif', '.ico', '.bmp', '.heic', '.heif', '.tif', '.tiff']);
 const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.webm', '.mov']);
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac']);
 const HTML_EXTS = new Set(['.html', '.htm']);
@@ -376,52 +397,191 @@ export function inspectLocalFileMeta(rawPath, extraRoots = []) {
   return base;
 }
 
-export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], { download = false } = {}) {
-  const segs = String(encodedSubPath || '')
-    .split('/')
-    .filter((s) => s.length > 0)
-    .map((s) => {
+export function parseThumbMaxDim(rawThumb) {
+  if (rawThumb === undefined || rawThumb === null || rawThumb === false) return null;
+  const s = String(rawThumb).trim();
+  if (!s || !/^\d+$/.test(s)) return null;
+  const parsed = Number.parseInt(s, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
+  return Math.min(THUMB_MAX_DIM, Math.max(THUMB_MIN_DIM, parsed));
+}
+
+function buildThumbCacheFilename(absPath, stat, maxDim) {
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${absPath}:${stat.mtimeMs}:${stat.size}:${maxDim}`)
+    .digest('hex');
+  return `${hash}.jpg`;
+}
+
+export async function pruneThumbCacheIfNeeded(
+  cacheDir = DEFAULT_THUMB_CACHE_DIR,
+  { maxFiles = THUMB_CACHE_MAX_FILES, evictCount = THUMB_CACHE_EVICT_COUNT } = {},
+) {
+  if (pruningThumbDirs.has(cacheDir)) return 0;
+  pruningThumbDirs.add(cacheDir);
+  try {
+    const names = await fs.promises.readdir(cacheDir);
+    const candidates = names.filter((n) => n.endsWith('.jpg') && !n.includes('.tmp.'));
+    if (candidates.length <= maxFiles) return 0;
+
+    const entries = (await Promise.all(
+      candidates.map(async (name) => {
+        const fullPath = path.join(cacheDir, name);
+        try {
+          const st = await fs.promises.stat(fullPath);
+          if (!st.isFile()) return null;
+          return { fullPath, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      }),
+    )).filter(Boolean);
+
+    if (entries.length <= maxFiles) return 0;
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const targetKeep = Math.max(0, maxFiles - evictCount);
+    const toRemoveCount = Math.min(entries.length, Math.max(evictCount, entries.length - targetKeep));
+    const toRemove = entries.slice(0, toRemoveCount);
+    await Promise.all(toRemove.map((item) => fs.promises.unlink(item.fullPath).catch(() => {})));
+    return toRemove.length;
+  } catch {
+    return 0;
+  } finally {
+    pruningThumbDirs.delete(cacheDir);
+  }
+}
+
+async function ensureThumbnailFile(
+  absPath,
+  stat,
+  maxDim,
+  {
+    cacheDir = DEFAULT_THUMB_CACHE_DIR,
+    platform = process.platform,
+    execFileFn = execFileAsync,
+    maxFiles = THUMB_CACHE_MAX_FILES,
+    evictCount = THUMB_CACHE_EVICT_COUNT,
+  } = {},
+) {
+  if (platform !== 'darwin') {
+    return { ok: false, reason: 'unsupported-platform' };
+  }
+
+  await fs.promises.mkdir(cacheDir, { recursive: true });
+  const cacheName = buildThumbCacheFilename(absPath, stat, maxDim);
+  const cacheFile = path.join(cacheDir, cacheName);
+
+  try {
+    const cachedStat = await fs.promises.stat(cacheFile);
+    if (cachedStat.isFile() && cachedStat.size > 0 && cachedStat.size < stat.size) {
+      return { ok: true, cacheFile, size: cachedStat.size, cacheStatus: 'hit' };
+    }
+  } catch {
+    // Cache miss
+  }
+
+  let pending = inFlightThumbs.get(cacheFile);
+  let isLeader = false;
+  if (!pending) {
+    isLeader = true;
+    pending = (async () => {
+      const tmpFile = `${cacheFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp.jpg`;
       try {
-        return decodeURIComponent(s);
+        await execFileFn(
+          'sips',
+          ['-Z', String(maxDim), '-s', 'format', 'jpeg', '-s', 'formatOptions', '82', absPath, '--out', tmpFile],
+          { timeout: THUMB_SIPS_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+        );
+        const outStat = await fs.promises.stat(tmpFile);
+        if (!outStat.isFile() || outStat.size <= 0 || outStat.size >= stat.size) {
+          await fs.promises.unlink(tmpFile).catch(() => {});
+          return { ok: false, reason: 'not-smaller' };
+        }
+        await fs.promises.rename(tmpFile, cacheFile);
+        pruneThumbCacheIfNeeded(cacheDir, { maxFiles, evictCount }).catch(() => {});
+        return { ok: true, cacheFile, size: outStat.size };
       } catch {
-        return s;
+        await fs.promises.unlink(tmpFile).catch(() => {});
+        return { ok: false, reason: 'sips-failed' };
+      }
+    })();
+    inFlightThumbs.set(cacheFile, pending);
+    pending.finally(() => {
+      if (inFlightThumbs.get(cacheFile) === pending) {
+        inFlightThumbs.delete(cacheFile);
       }
     });
-  if (segs.length === 0) {
-    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Missing file path');
-    return;
   }
 
-  const candidate = segs[0] === '~'
-    ? path.join(os.homedir(), ...segs.slice(1))
-    : '/' + segs.join('/');
-  const check = resolveAllowedLocalPath(candidate, extraRoots);
-  if (!check.ok) {
-    res.writeHead(check.statusCode || 403, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end(check.error || 'Access denied');
-    return;
-  }
+  const result = await pending;
+  if (!result.ok) return result;
+  return { ...result, cacheStatus: isLeader ? 'miss' : 'hit' };
+}
 
-  let filePath = check.realPath;
-  let stat = check.stat;
-  if (check.isDir) {
-    const idxCandidate = path.join(filePath, 'index.html');
-    const idxCheck = resolveAllowedLocalPath(idxCandidate, extraRoots);
-    if (idxCheck.ok && idxCheck.isFile) {
-      filePath = idxCheck.realPath;
-      stat = idxCheck.stat;
-    } else if (!idxCheck.ok && idxCheck.statusCode === 403) {
-      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(idxCheck.error || 'Access denied');
-      return;
-    } else {
-      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('目标路径是一个目录');
-      return;
+export async function serveImageThumbnailIfRequested(req, res, absPath, rawThumb, options = {}) {
+  try {
+    const maxDim = parseThumbMaxDim(rawThumb);
+    if (!maxDim) return false;
+
+    const resolvedPath = path.resolve(String(absPath || ''));
+    const ext = path.extname(resolvedPath).toLowerCase();
+    if (!THUMB_IMAGE_EXTS.has(ext)) return false;
+
+    let fileStat = options.stat || null;
+    if (!fileStat) {
+      try {
+        fileStat = await fs.promises.stat(resolvedPath);
+      } catch {
+        return false;
+      }
     }
-  }
+    if (!fileStat.isFile() || fileStat.size <= 0) return false;
 
+    const thumb = await ensureThumbnailFile(resolvedPath, fileStat, maxDim, options);
+    if (!thumb.ok) return false;
+
+    const baseHeaders = {
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...(options.extraHeaders || {}),
+      'Content-Type': 'image/jpeg',
+      'X-Thumb-Cache': thumb.cacheStatus,
+      'X-Thumb-Max-Dim': String(maxDim),
+    };
+
+    if (req.method === 'HEAD') {
+      if (res.headersSent || res.writableEnded || res.destroyed) return true;
+      res.writeHead(200, {
+        ...baseHeaders,
+        'Content-Length': thumb.size,
+      });
+      res.end();
+      return true;
+    }
+
+    let buf;
+    try {
+      buf = await fs.promises.readFile(thumb.cacheFile);
+    } catch {
+      return false;
+    }
+    if (!buf || buf.length === 0 || buf.length >= fileStat.size) {
+      return false;
+    }
+    if (res.headersSent || res.writableEnded || res.destroyed) return true;
+    res.writeHead(200, {
+      ...baseHeaders,
+      'Content-Length': buf.length,
+    });
+    res.end(buf);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function serveOriginalBrowseFile(req, res, filePath, stat, { download = false } = {}) {
   const mimeType = getMimeType(filePath);
   const fileName = path.basename(filePath);
   const ext = path.extname(fileName).toLowerCase();
@@ -507,6 +667,70 @@ export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], 
   res.on('close', () => { if (!stream.destroyed) stream.destroy(); });
   stream.on('error', () => { if (!res.writableEnded) res.end(); });
   stream.pipe(res);
+}
+
+export function serveLocalBrowseFile(req, res, encodedSubPath, extraRoots = [], { download = false, thumb = null, thumbOptions = undefined } = {}) {
+  const segs = String(encodedSubPath || '')
+    .split('/')
+    .filter((s) => s.length > 0)
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    });
+  if (segs.length === 0) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Missing file path');
+    return;
+  }
+
+  const candidate = segs[0] === '~'
+    ? path.join(os.homedir(), ...segs.slice(1))
+    : '/' + segs.join('/');
+  const check = resolveAllowedLocalPath(candidate, extraRoots);
+  if (!check.ok) {
+    res.writeHead(check.statusCode || 403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(check.error || 'Access denied');
+    return;
+  }
+
+  let filePath = check.realPath;
+  let stat = check.stat;
+  if (check.isDir) {
+    const idxCandidate = path.join(filePath, 'index.html');
+    const idxCheck = resolveAllowedLocalPath(idxCandidate, extraRoots);
+    if (idxCheck.ok && idxCheck.isFile) {
+      filePath = idxCheck.realPath;
+      stat = idxCheck.stat;
+    } else if (!idxCheck.ok && idxCheck.statusCode === 403) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(idxCheck.error || 'Access denied');
+      return;
+    } else {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('目标路径是一个目录');
+      return;
+    }
+  }
+
+  const maxDim = !download ? parseThumbMaxDim(thumb) : null;
+  const ext = path.extname(path.basename(filePath)).toLowerCase();
+  if (maxDim && THUMB_IMAGE_EXTS.has(ext)) {
+    return serveImageThumbnailIfRequested(req, res, filePath, maxDim, {
+      stat,
+      ...(thumbOptions || {}),
+    }).then((served) => {
+      if (served || res.headersSent || res.writableEnded || res.destroyed) return;
+      serveOriginalBrowseFile(req, res, filePath, stat, { download });
+    }).catch(() => {
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
+      serveOriginalBrowseFile(req, res, filePath, stat, { download });
+    });
+  }
+
+  serveOriginalBrowseFile(req, res, filePath, stat, { download });
 }
 
 // --- Network Context Detection ---

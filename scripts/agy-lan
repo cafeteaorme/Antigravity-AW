@@ -197,6 +197,7 @@ wait_for_health() {
 
 install_hook() {
   local script_path="${PROJECT_DIR}/scripts/desktop-hook-register.sh"
+  chmod +x "$script_path" 2>/dev/null || true
   local escaped_script="${script_path//\\/\\\\}"
   escaped_script="${escaped_script//\"/\\\"}"
   local hook_cmd="\"${escaped_script}\" --silent"
@@ -215,11 +216,14 @@ install_hook() {
     try { hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8")); } catch {}
     const cmd = process.argv[1];
     hooks["antigravity-lan-bridge"] = {
+      SessionStart: [{ type: "command", command: cmd, timeout: 3 }],
       PreInvocation: [{ type: "command", command: cmd, timeout: 3 }],
       Stop: [{ type: "command", command: cmd, timeout: 3 }],
     };
-    fs.writeFileSync(hooksPath, JSON.stringify(hooks, null, 2) + "\n", "utf8");
-    console.log("✓ 已写入官方全局桌面桥接 Hook: " + hooksPath);
+    const tmp = `${hooksPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(hooks, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, hooksPath);
+    console.log("✓ 已写入官方全局桌面桥接 Hook（SessionStart + PreInvocation + Stop）: " + hooksPath);
   ' "$hook_cmd"
 }
 
@@ -243,15 +247,56 @@ check_tailscale_status() {
   fi
 }
 
+# A caller inside this job can disappear during restart. Never unregister it.
+check_aw_health() {
+  curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$1/api/health" 2>/dev/null |
+    "$NODE_BIN" -e '
+      try {
+        const h = JSON.parse(require("fs").readFileSync(0, "utf8"));
+        if (h.ok !== true || h.service !== "antigravity-lan") process.exit(1);
+        if (process.argv[1] === "idle" && (h.activeCount !== 0 || h.pendingCount !== 0)) process.exit(1);
+      } catch { process.exit(1); }
+    ' "$2"
+}
+
+start_launch_agent() {
+  local port="$1" action="$2" domain="gui/$(id -u)"
+  local target="$domain/$PLIST_LABEL" info pid old_pid='' i
+  if ! info="$(launchctl print "$target" 2>/dev/null)"; then
+    write_plist || return 1
+    launchctl bootstrap "$domain" "$PLIST_PATH" || return 1
+  else
+    pid="$(awk '$1 == "pid" && $2 == "=" {print $3; exit}' <<< "$info")"
+    if [[ -z "$pid" ]]; then
+      launchctl kickstart "$target" || return 1
+    elif [[ "$action" == restart ]]; then
+      if [[ "${XPC_SERVICE_NAME:-}" == "$PLIST_LABEL" ]]; then
+        echo '当前命令来自 AW 自身，请在任务完成后从独立终端重启。' >&2
+        return 1
+      fi
+      if ! check_aw_health "$port" idle; then
+        echo '未重启。存在运行中任务、待审批请求，或无法确认 AW 空闲。请在任务结束后从独立终端检查 agy-lan status。' >&2
+        return 1
+      fi
+      old_pid="$pid"
+      launchctl kickstart -k "$target" || return 1
+    fi
+  fi
+  for ((i = 0; i < 24; i++)); do
+    pid="$(launchctl print "$target" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3; exit}')" || pid=''
+    if [[ -n "$pid" && "$pid" != "$old_pid" ]] && check_aw_health "$port" ready; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo '未确认 AW 进程就绪。请检查 agy-lan logs。若已修改端口或启动配置，请在空闲时从独立终端执行 agy-lan stop 后再执行 agy-lan start。' >&2
+  return 1
+}
+
 restart_daemon_service() {
   local port="$1"
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    write_plist
-    launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
-    sleep 0.5
-    launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
-    wait_for_health "$port"
-    return $?
+    start_launch_agent "$port" restart
   elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     write_systemd_unit
     systemctl --user daemon-reload
@@ -341,16 +386,39 @@ run_doctor() {
     ok=0
   fi
 
-  # 4. Desktop hook
-  if [[ -f "$HOME/.gemini/config/hooks.json" ]] && grep -q "antigravity-lan-bridge" "$HOME/.gemini/config/hooks.json" 2>/dev/null; then
-    echo "✓ 桌面桥接 Hook: 已安装"
+  # 4. Desktop hook & live desktop bridge probe
+  local hook_status=""
+  hook_status="$(PROJECT_DIR="$PROJECT_DIR" AGY_LAN_CONFIG_DIR="$CONFIG_DIR" "$NODE_BIN" --input-type=module -e '
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    const { checkDesktopHookStatus } = await import(pathToFileURL(path.join(process.env.PROJECT_DIR, "server/desktop-bridge.mjs")).href);
+    const st = checkDesktopHookStatus(process.env.PROJECT_DIR);
+    console.log(st.hookUpToDate ? "up_to_date" : st.hookInstalled ? "outdated" : "missing");
+  ' 2>/dev/null || echo "missing")"
+  if [[ "$hook_status" == "up_to_date" ]]; then
+    echo "✓ 桌面桥接 Hook: 已安装且为最新（SessionStart + PreInvocation + Stop）"
   else
     if [[ "$fix_mode" == "1" ]]; then
       install_hook
+    elif [[ "$hook_status" == "outdated" ]]; then
+      echo "! 桌面桥接 Hook: 已安装但缺少 SessionStart 或路径过期（可执行 agy-lan doctor --fix 自动修复）"
     else
       echo "! 桌面桥接 Hook: 未安装（可执行 agy-lan install-hook 或 agy-lan doctor --fix）"
     fi
   fi
+
+  PROJECT_DIR="$PROJECT_DIR" AGY_LAN_CONFIG_DIR="$CONFIG_DIR" "$NODE_BIN" --input-type=module -e '
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    const { getDesktopBridgeStatus } = await import(pathToFileURL(path.join(process.env.PROJECT_DIR, "server/desktop-bridge.mjs")).href);
+    const st = await getDesktopBridgeStatus({ force: true, projectDir: process.env.PROJECT_DIR });
+    if (st.online) {
+      console.log(`✓ 桌面端桥接: 在线（${st.address}，已同步 ${st.liveConversations.length} 条桌面会话）`);
+    } else {
+      console.log(`! 桌面端桥接: 离线 [${st.code}] ${st.reason}`);
+      if (st.diagnosis) console.log(`  诊断: ${st.diagnosis}`);
+    }
+  ' 2>/dev/null || true
 
   # 5. Daemon unit PATH & config dir parity
   local os_name
@@ -361,7 +429,12 @@ run_doctor() {
     else
       if [[ "$fix_mode" == "1" ]]; then
         write_plist
-        needs_restart=1
+        if launchctl print "gui/$(id -u)/$PLIST_LABEL" >/dev/null 2>&1; then
+          echo '已修复磁盘配置。已加载的启动项仍使用原参数，请在空闲时从独立终端执行 agy-lan stop 后再执行 agy-lan start。' >&2
+          ok=0
+        else
+          needs_restart=1
+        fi
         echo "✓ 已重写 launchd 守护配置（刷新 PATH 与 AGY_LAN_CONFIG_DIR）: ${PLIST_PATH}"
       else
         echo "! 守护配置 (launchd): 缺失或未包含当前 Node PATH (${NODE_DIR}) / AGY_LAN_CONFIG_DIR（运行 agy-lan doctor --fix 自动修复）"
@@ -387,7 +460,7 @@ run_doctor() {
   # 7. Live health (with --fix auto-restart if needed)
   local healthy=0
   local health_json=""
-  if health_json="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null)"; then
+  if health_json="$(curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null)"; then
     healthy=1
   fi
 
@@ -417,15 +490,8 @@ case "$cmd" in
   install-daemon|start)
     port="$(get_port)"
     if [[ "$(uname -s)" == "Darwin" ]]; then
-      write_plist
-      launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
-      sleep 0.5
-      launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
-      if wait_for_health "$port"; then
-        echo "✓ 常驻服务已启动（macOS launchd: ${PLIST_LABEL}）"
-      else
-        echo "! 已注册 launchd 服务，但 /api/health 暂未就绪，请检查 agy-lan logs" >&2
-      fi
+      start_launch_agent "$port" start || exit 1
+      echo "AW 服务已就绪（macOS launchd: ${PLIST_LABEL}）"
       print_urls_and_qr
     elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       write_systemd_unit
@@ -467,15 +533,8 @@ case "$cmd" in
   restart)
     port="$(get_port)"
     if [[ "$(uname -s)" == "Darwin" ]]; then
-      write_plist
-      launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
-      sleep 0.5
-      launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
-      if wait_for_health "$port"; then
-        echo "✓ 服务已重启"
-      else
-        echo "! 已重启 launchd 服务，但 /api/health 暂未就绪，请检查 agy-lan logs" >&2
-      fi
+      start_launch_agent "$port" restart || exit 1
+      echo "AW 服务已就绪（macOS launchd: ${PLIST_LABEL}）"
       print_urls_and_qr
     elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       write_systemd_unit

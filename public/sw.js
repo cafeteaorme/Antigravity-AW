@@ -1,9 +1,10 @@
-const CACHE = 'agy-lan-v2.14.0';
+const CACHE = 'agy-lan-v2.15.2';
 const SHELL = [
   './',
   './css/app.css',
   './css/spire-update-guard.css',
   './js/icons.js',
+  './js/qr-svg.js',
   './js/sfx.js',
   './js/pokespire-ui.js',
   './js/spire-update-guard.js',

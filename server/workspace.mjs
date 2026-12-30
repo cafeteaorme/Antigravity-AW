@@ -206,24 +206,68 @@ export function saveUpload({ name = 'upload.bin', mimeType = 'application/octet-
 
   return {
     id,
+    storedName,
     kind: isImage ? 'image' : 'file',
     name: safeBase,
     mimeType: isImage ? (mimeType || getMimeType(safeBase)) : (mimeType || 'application/octet-stream'),
     size: buf.length,
     savedPath,
     previewUrl: `api/uploads/${encodeURIComponent(storedName)}`,
-    base64: isImage ? cleanB64 : undefined,
     textPreview,
   };
 }
 
 export function resolveUploadPath(storedName) {
+  const cleanName = path.basename(String(storedName || '').trim());
+  if (!cleanName || cleanName === '.' || cleanName === '..') {
+    throw new Error('无效的附件名称');
+  }
   const base = path.resolve(UPLOADS_DIR);
-  const full = path.resolve(base, path.basename(String(storedName || '')));
+  const full = path.resolve(base, cleanName);
   if (!full.startsWith(base + path.sep) || !fs.existsSync(full)) {
     throw new Error('附件不存在');
   }
-  return full;
+  const realBase = fs.realpathSync(base);
+  const realFull = fs.realpathSync(full);
+  if (!realFull.startsWith(realBase + path.sep)) {
+    throw new Error('附件路径越界');
+  }
+  return realFull;
+}
+
+export function extractUploadStoredName(att) {
+  if (!att || typeof att !== 'object') return '';
+  if (typeof att.storedName === 'string' && att.storedName.trim()) {
+    return path.basename(att.storedName.trim());
+  }
+  const previewUrl = typeof att.previewUrl === 'string' ? att.previewUrl.trim() : '';
+  const m = previewUrl.match(/(?:^|\/)api\/uploads\/([^/?#]+)/i);
+  if (m && m[1]) {
+    try {
+      return path.basename(decodeURIComponent(m[1]));
+    } catch {
+      return path.basename(m[1]);
+    }
+  }
+  const savedPath = typeof att.savedPath === 'string' ? att.savedPath.trim() : '';
+  if (savedPath) {
+    const base = path.resolve(UPLOADS_DIR);
+    const resolved = path.resolve(savedPath);
+    if (resolved.startsWith(base + path.sep)) {
+      return path.basename(resolved);
+    }
+  }
+  return '';
+}
+
+export function resolveAttachmentUploadPath(att) {
+  const storedName = extractUploadStoredName(att);
+  if (!storedName) return '';
+  try {
+    return resolveUploadPath(storedName);
+  } catch {
+    return '';
+  }
 }
 
 function hasSkippedSegment(relPath) {
